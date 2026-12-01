@@ -648,37 +648,39 @@ static void tunnel(led *self, void *)
 }
 
 // новогодняя гирлянда: несколько праздничных цветов живут на ленте, каждый диод
-// дышит сам по себе, а раз в 90 кадров цвета меняются и переезжают на другие места
+// дышит сам по себе, а раз в PALETTE_TICKS кадров палитра пересобирается
 static void new_year_garland(led *self, void *)
 {
   // палитра задана в явном RGB: у WS2812 зелёный самый яркий, синий самый
-  // тусклый, поэтому зелёный приглушён, а в синий добавлен баланс каналов
+  // тусклый, поэтому оттенки подобраны вручную, а холодные даны в нескольких вариантах
   static const rgb8_t warm_red[] = {
     {255,   0,   0},   // красный
-    {255,  60,  20},   // алый
-    {255, 110,   0},   // оранжевый
+    {255,  30,   0},   // алый
+    {255,  50,   0},   // оранжевый
+    {255,  0,   30},   // янтарный
   };
   static const rgb8_t warm_soft[] = {
-    {255, 60,   0},   // золотой
-    {255, 210,  0},   // тёплый жёлтый
+    {255, 200,  0},    // жёлтый
+    {255, 100,  20},   // медовый
   };
   static const rgb8_t cool[] = {
     {  0, 255,   0},   // зелёный
-    {  0, 200, 100},   // бирюзовый
-    {  0,  10, 255},   // синий
-    {120,   0, 250},   // фиолетовый
+    {  0, 120, 255},   // голубой
+    {  0,  20, 255},   // синий
+    {140,   0, 255},   // фиолетовый
   };
   const uint8_t NR = sizeof(warm_red) / sizeof(warm_red[0]);
   const uint8_t NS = sizeof(warm_soft) / sizeof(warm_soft[0]);
   const uint8_t NC = sizeof(cool) / sizeof(cool[0]);
-  const uint8_t P = 4;                             // сколько цветов одновременно
+  const uint8_t P = 7;                             // сколько цветов одновременно
+  const uint16_t PALETTE_TICKS = 150;              // как часто менять палитру (кадров)
 
   static std::vector<uint16_t> ph;                 // фаза дыхания каждого диода
   static std::vector<uint8_t> steps, amp, offi;    // скорость, амплитуда, «тёмная» пауза
   static std::vector<uint8_t> ci, nci;             // текущий цвет и назначенный
   static std::vector<uint8_t> cr, cg, cb;          // RGB, который сейчас горит
   static rgb8_t pal[P];
-  static uint8_t tick = 0;
+  static uint16_t tick = 0;
   static bool started = false;
   uint16_t count = self->get_count_led();
 
@@ -694,38 +696,56 @@ static void new_year_garland(led *self, void *)
     cb.assign(count, 0);
     for (uint16_t i = 0; i < count; i++) {
       ph[i] = rnd(512);
-      steps[i] = 1 + rnd(4);
+      steps[i] = 1 + rnd(3);
       amp[i] = 140 + rnd(116);   // у каждого своя максимальная яркость
-      offi[i] = rnd(110);        // и своя длительность тёмной паузы
+      offi[i] = rnd(150);        // и своя длительность тёмной паузы
     }
     tick = 0;
     started = false;
   }
 
   if (tick == 0) {
-    // красный есть в палитре всегда, плюс второй «горячий» и два мягких тёплых
-    pal[0] = warm_red[0];
-    pal[1] = warm_red[1 + rnd(NR - 1)];   // алый или оранжевый
+    // 5 тёплых + 1 холодный акцент: тёплая гамма доминирует, как в оригинале
+    uint8_t w0 = rnd(NR), w1, w2;
+    do { w1 = rnd(NR); } while (w1 == w0);
+    do { w2 = rnd(NR); } while (w2 == w0 || w2 == w1);
+    pal[0] = warm_red[w0];
+    pal[1] = warm_red[w1];
+    pal[2] = warm_red[w2];
 
     uint8_t s0 = rnd(NS), s1;
     do { s1 = rnd(NS); } while (s1 == s0);
-    pal[2] = warm_soft[s0];
-    pal[3] = warm_soft[s1];
+    pal[3] = warm_soft[s0];
+    pal[4] = warm_soft[s1];
 
-    // редкий приглушённый холодный акцент, чтобы не перебивал тёплую гамму
-    if (rnd(100) < 20) {
-      rgb8_t c = cool[rnd(NC)];
-      rgb8_t dim = {(uint8_t)(c.r * 0.5f), (uint8_t)(c.g * 0.5f), (uint8_t)(c.b * 0.5f)};
-      pal[rnd(P)] = dim;
+    // холодный — только иногда, как редкий акцент в оригинале;
+    // иначе шестой слот занимает оставшийся тёплый красный
+    uint8_t w3 = 0;
+    while (w3 < NR && (w3 == w0 || w3 == w1 || w3 == w2)) w3++;
+    if (w3 >= NR) w3 = rnd(NR);   // страховка, если тёплых красных всего три
+    pal[5] = rnd(2) ? cool[rnd(NC)] : warm_red[w3];
+
+    // раздаём цвета, не повторяя один индекс подряд —
+    // больше нет одинаковых «троек в ряд»
+    for (uint16_t i = 0; i < count; i++) {
+      uint8_t v;
+      do {
+        v = rnd(P);
+      } while (i > 0 && (v == nci[i - 1] || (i > 1 && v == nci[i - 2])));
+      nci[i] = v;
     }
-
-    for (uint16_t i = 0; i < count; i++) nci[i] = rnd(P);
 
     // при первом запуске сразу раскрашиваем, чтобы лента не стояла чёрной
     if (!started) {
       for (uint16_t i = 0; i < count; i++) {
-        ci[i] = nci[i];
-        rgb8_t c = pal[ci[i]];
+        uint8_t k = nci[i];
+        rgb8_t c = pal[k];
+        for (uint8_t tries = 0; tries < P; tries++) {
+          if (i == 0 || !(c.r == cr[i - 1] && c.g == cg[i - 1] && c.b == cb[i - 1])) break;
+          k = (k + 1) % P;
+          c = pal[k];
+        }
+        ci[i] = k;
         cr[i] = c.r;
         cg[i] = c.g;
         cb[i] = c.b;
@@ -733,32 +753,50 @@ static void new_year_garland(led *self, void *)
       started = true;
     }
   }
-  tick = (tick + 1) % 90;
+  tick = (tick + 1) % PALETTE_TICKS;
 
   for (uint16_t i = 0; i < count; i++) {
     uint16_t tri = ph[i] < 256 ? ph[i] : 511 - ph[i];
     uint16_t d = tri > offi[i] ? tri - offi[i] : 0;        // сначала посидеть погасшим
-    uint8_t lvl = (uint8_t)(d * 255 / (255 - offi[i]));
-    lvl = (uint8_t)((uint16_t)lvl * lvl / 255);            // мягкий низ
+
+    // x: 0..255 по активной (светящейся) части полуцикла
+    uint32_t x = (uint32_t)d * 255 / (255 - offi[i]);
+
+    // почти исходный квадрат (x²), поэтому угасание хорошо видно;
+    // у самой вершины добавляем мягкое скругление:
+    // f = t² + 2·t⁶·(1−t) — наклон в пике нулевой, а середина остаётся тусклой
+    uint32_t x2 = x * x / 255;                    // t², 0..255
+    uint32_t x6 = x2 * x2 / 255 * x2 / 255;       // t⁶, 0..255
+    uint32_t s = x2 + 2 * x6 * (255 - x) / 255;   // 0..255
+
+    uint8_t lvl = (uint8_t)s;
     lvl = (uint8_t)((uint16_t)lvl * amp[i] / 255);         // своя амплитуда
 
     // новый цвет примеряем только когда диод полностью погас —
     // поэтому смена палитры не видна глазом, нет рывка на ярком
-    bool pending = ci[i] != nci[i];
     if (lvl == 0) {
-      ci[i] = nci[i];
-      rgb8_t c = pal[ci[i]];
+      // и не берём оттенок, который уже горит у соседа — так не бывает «троек в ряд»
+      uint8_t k = nci[i];
+      rgb8_t c = pal[k];
+      for (uint8_t tries = 0; tries < P; tries++) {
+        bool same_left = i > 0 &&
+          c.r == cr[i - 1] && c.g == cg[i - 1] && c.b == cb[i - 1];
+        bool same_right = i + 1 < count &&
+          c.r == cr[i + 1] && c.g == cg[i + 1] && c.b == cb[i + 1];
+        if (!same_left && !same_right) break;
+        k = (k + 1) % P;
+        c = pal[k];
+      }
+      ci[i] = k;
       cr[i] = c.r;
       cg[i] = c.g;
       cb[i] = c.b;
-      pending = false;
     }
 
     self->set_pixel(i, cr[i] * lvl / 255, cg[i] * lvl / 255, cb[i] * lvl / 255);
 
-    // пока цвет не обновлён — подгоняем фазу, чтобы диод ушёл в темноту
-    // и принял новую палитру в пределах одного цикла, а не висел со старым
-    ph[i] = (ph[i] + steps[i] + (pending ? 4 : 0)) % 512;
+    // фаза идёт ровно, без ускорения при смене цвета — движение остаётся мягким
+    ph[i] = (ph[i] + steps[i]) % 512;
   }
   self->show();
   self->wait(frame_ms(self, 40, 10));

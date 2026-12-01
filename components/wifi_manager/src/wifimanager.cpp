@@ -731,6 +731,17 @@ static esp_err_t api_network_handler_post(httpd_req_t *req) {
   return send_json_status(req, "status", false, "error", "fail parse json");
 }
 
+static esp_err_t api_isled_handler_get(httpd_req_t *req) {
+  wifimanager *wifi = (wifimanager*)req->user_ctx;
+
+  cJSON *root = cJSON_CreateObject();
+  if (!root) return send_json_status(req, "status", false, "error", "OOM");
+  cJSON_AddBoolToObject(root, "led_controller", true);
+  cJSON_AddStringToObject(root, "mdns_name", wifi->get_mdns_name().c_str());
+  return send_resp_json(root, req);
+}
+
+
 void wifimanager::register_handlers(httpd_handle_t httpd)
 {
   httpd_uri_t wifi_handler_post = {
@@ -748,4 +759,12 @@ void wifimanager::register_handlers(httpd_handle_t httpd)
     .user_ctx = this
   };
   httpd_register_uri_handler(httpd, &wifi_handler_get);
+
+  httpd_uri_t isled_get = {
+    .uri = "/api/isled",
+    .method = HTTP_GET,
+    .handler = api_isled_handler_get,
+    .user_ctx = this
+  };
+  httpd_register_uri_handler(httpd, &isled_get);
 }
