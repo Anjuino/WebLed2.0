@@ -5,6 +5,7 @@
 #include "i_light_sensor.h"
 #include "i_schedule.h"
 #include "i_motion.h"
+#include "i_sequence.h"
 #include <algorithm>
 #include <cstring>
 #include <math.h>
@@ -62,6 +63,7 @@ device::device() : settings(STORAGE_DEVICE, false)
   add_automation<i_light_sensor>(KEY_LIGHT_SENSOR_CONFIG);
   add_automation<i_schedule>(KEY_SCHEDULE_CONFIG);
   add_automation<i_motion>(KEY_MOTION_CONFIG);
+  add_automation<i_sequence>(KEY_SEQUENCE_CONFIG);
 }
 
 device::~device()
@@ -105,6 +107,7 @@ static esp_err_t api_device_handler_post(httpd_req_t *req) {
       { "light_sensor", KEY_LIGHT_SENSOR_CONFIG },
       { "schedule",     KEY_SCHEDULE_CONFIG },
       { "motion",       KEY_MOTION_CONFIG },
+      { "sequence",     KEY_SEQUENCE_CONFIG },
     };
 
     // Сначала проверяем все секции, чтобы не сохранить половину конфига.
@@ -177,6 +180,9 @@ static esp_err_t api_device_handler_get(httpd_req_t *req) {
 
     cJSON *motion = cJSON_Parse(contorller->load_config(KEY_MOTION_CONFIG).c_str());
     if (motion) cJSON_AddItemToObject(root, "motion", motion);
+
+    cJSON *sequence = cJSON_Parse(contorller->load_config(KEY_SEQUENCE_CONFIG).c_str());
+    if (sequence) cJSON_AddItemToObject(root, "sequence", sequence);
 
     return send_resp_json(root, req);
   }

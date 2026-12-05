@@ -47,7 +47,7 @@ Insomnia, Swagger Editor.
 | POST   | `/api/time`                | Сменить часовой пояс |
 | GET    | `/api/device?info`         | Температура CPU, память, текущее время |
 | GET    | `/api/device?state`        | Кто сейчас владеет лентой + состояние автоматик |
-| GET    | `/api/device?config`       | Конфиг автоматик (кнопка, датчик света, расписание) из NVS |
+| GET    | `/api/device?config`       | Конфиг автоматик (кнопка, датчик света, расписание, последовательность) из NVS |
 | GET    | `/api/device?restart`      | Перезагрузка |
 | POST   | `/api/device`              | Сохранить конфиг автоматик — **ребут** |
 | GET    | `/api/network?info`        | Текущий режим WiFi и SSID/пароли STA/AP |
@@ -289,13 +289,14 @@ curl -X POST http://192.168.0.50/api/led -H 'Content-Type: application/json' \
   "button":       { "applied": true, "holding": true, "remaining_sec": 135 },
   "light_sensor": { "value": 1234, "is_dark": true, "applied": true },
   "schedule":     { "applied": true },
-  "motion":       { "applied": true, "holding": true, "remaining_sec": 40, "light": 120, "is_dark": true, "last_light": 118 }
+  "motion":       { "applied": true, "holding": true, "remaining_sec": 40, "light": 120, "is_dark": true, "last_light": 118 },
+  "sequence":     { "active": true, "running": true, "count_repeat": 5, "cycles_done": 1, "remaining_cycles": 4, "steps": 10, "step": 3, "remaining_sec": 17 }
 }
 ```
 
 - `current_owner` — имя автоматики, которая сейчас держит ленту; `""` — никто (или включён ручной режим).
-- Секции `button`/`light_sensor`/`schedule`/`motion` есть, если для автоматики есть конфиг в NVS
-  (в том числе при `is_active: false` — тогда `applied` всегда `false`).
+- Секции `button`/`light_sensor`/`schedule`/`motion`/`sequence` есть, если для автоматики есть конфиг в NVS
+  (в том числе при `is_active: false` — тогда `applied`/`running` всегда `false`).
   - `applied` — автоматика сейчас применила своё состояние к ленте.
   - `button.holding` — кнопка держит ленту (нажата и ещё не отпущена таймером или повтором).
   - `button.remaining_sec` — сколько ещё держать, сек; `-1` — до повторного нажатия (`hold: 0`).
@@ -304,12 +305,16 @@ curl -X POST http://192.168.0.50/api/led -H 'Content-Type: application/json' \
   - `motion.holding` / `motion.remaining_sec` — как у кнопки; `motion.light`, `motion.is_dark` и `motion.last_light` есть, только если в конфиге задан блок `light_sensor`.
     `light` — последний замер из опроса (раз в 10 с), `last_light` — значение, по которому принято решение на последнем движении
     (датчик читается заново в момент движения), `is_dark` — это решение.
+  - `sequence.running` — последовательность сейчас выполняется; `step` — текущий шаг (с 1), `steps` — всего шагов,
+    `remaining_sec` — сколько осталось до следующего шага, `active` — включена ли она.
+    `count_repeat` — 0 бесконечно, 1 один раз, 2..100 количество полных проходов;
+    `cycles_done` — сколько полных проходов уже завершено; `remaining_cycles` — сколько осталось (для конечного числа).
 
 ---
 
 ## `GET /api/device?config`
 
-Возвращает сохранённые в NVS конфиги (`STORAGE_DEVICE`: `btn_cfg`, `light_cfg`, `schedule_cfg`, `motion_cfg`) как есть.
+Возвращает сохранённые в NVS конфиги (`STORAGE_DEVICE`: `btn_cfg`, `light_cfg`, `schedule_cfg`, `motion_cfg`, `seq_cfg`) как есть.
 Нет конфига — нет ключа. Формат — как в `POST /api/device`.
 
 ---
@@ -411,11 +416,21 @@ curl -X POST http://192.168.0.50/api/led -H 'Content-Type: application/json' \
         ]
       }
     ]
+  },
+  "sequence": {
+    "is_active": true,
+    "priority": 18,                         // 0..255; дефолт 18
+    "count_repeat": 1,                      // 0 — бесконечно, 1 — раз, 2..100 — проходов
+    "steps": [                              // до 10 шагов
+      { "mode": 1,  "brightness": 80, "speed": 50, "time": 30, "r": 255, "g": 0,   "b": 0   },
+      { "mode": 2,  "brightness": 80, "speed": 60, "time": 30, "r": 0,   "g": 255, "b": 0   },
+      { "mode": 3,  "brightness": 70, "speed": 40, "time": 30, "r": 0,   "g": 0,   "b": 255 }
+    ]
   }
 }
 ```
 
-Парсинг — `i_button::from_json` / `i_light_sensor::from_json` / `i_schedule::from_json`.
+Парсинг — `i_button::from_json` / `i_light_sensor::from_json` / `i_schedule::from_json` / `i_sequence::from_json`.
 Невалидные поля молча игнорируются (остаются значения по умолчанию).
 `speed` и `brightness` — **0..100** (контроллер игнорирует значения > 100);
 Чтобы интервал расписания гасил ленту — `mode: 255`. Для совместимости `mode: 0` и интервал без `led`
@@ -427,6 +442,35 @@ curl -X POST http://192.168.0.50/api/led -H 'Content-Type: application/json' \
 а после них оно забирает ленту обратно на ближайшем такте. Вне интервалов расписание ленту не держит (лента в это время находится
 в том состоянии, в котором была до захвата расписанием, или в последнем состоянии от ручного
 режима / другой автоматики).
+
+### Последовательность: `sequence`
+
+`sequence` — список эффектов, которые выполняются по очереди. Не привязан к реальному времени.
+
+| Поле | Описание |
+|---|---|
+| `is_active` | Включена ли последовательность |
+| `priority` | Приоритет, по умолчанию 18 |
+| `count_repeat` | `0` — бесконечно, `1` — один раз, `2..100` — количество полных проходов |
+| `steps` | До 10 шагов |
+| `steps[].mode` | id эффекта: 1..25, 254 (статический цвет), 255 (выкл) |
+| `steps[].brightness` | 0..100 |
+| `steps[].speed` | 0..100 |
+| `steps[].r`, `g`, `b` | Цвет шага, 0..255; по умолчанию 255/255/255 (белый) |
+| `steps[].time` | Секунды, 1..3600 |
+
+- Цвет шага применяется при старте шага и **не сохраняется** в NVS.
+- Цвет можно писать как `"r": 255, "g": 0, "b": 0` или вложенным объектом
+  `"color": { "r": 255, "g": 0, "b": 0 }`.
+- При `count_repeat: 1` (и вообще при конечном числе) после последнего прохода последовательность
+  вызывает `release()` (лента возвращается к состоянию до запуска) и записывает себе
+  `is_active: false` в NVS. Для повторного запуска её нужно снова включить через API/веб.
+- При `count_repeat: 0` после последнего шага она сразу начинает первый и продолжает удерживать ленту.
+  В NVS ничего не пишется.
+- Если последовательность прервалась из-за ручного режима или более приоритетной автоматики,
+  `is_active` не меняется. После перезагрузки она запустится снова, если осталась включённой.
+- Текущий шаг и счётчик проходов в NVS не сохраняются: после перезагрузки всегда старт с первого шага.
+
 
 ### Кнопка: `hold` и `repeat`
 

@@ -620,6 +620,8 @@ try {
   .day-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
   .day-head b { flex: 1; min-width: 120px; }
   .iv-row { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; padding: 8px 10px; background: var(--surface); border-radius: 8px; }
+  .iv-row.cur { box-shadow: inset 0 0 0 1px var(--accent); }
+  .iv-row.seq-row select { width: auto; flex: 1; min-width: 0; }
   .iv-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
   .iv-line input[type=time] { flex: 1; min-width: 0; }
   .iv-row select { width: 100%; }
@@ -790,6 +792,13 @@ try {
     .card-h,
     .grp-t,
     label.pw-row { flex-wrap: wrap; }
+    .ac-head { flex-wrap: wrap; row-gap: 6px; }
+    .ac-head .ac-icon, .ac-head > .sw, .ac-head > .btn { flex: none; }
+    .ac-head b { flex: 1 1 auto; min-width: max-content; white-space: nowrap; overflow-wrap: normal; font-size: 15px; }
+    .ac-head .badge { flex: none; max-width: 100%; white-space: nowrap; }
+    .iv-row { max-width: 100%; }
+    .iv-line { min-width: 0; }
+    .iv-sl { flex: 1 1 120px; min-width: 0; }
     label.pw-row { gap: 6px; }
     label.pw-row > span:first-child { width: 100%; }
     label.pw-row > .pw { flex: 1 1 100%; width: 100%; }
@@ -826,7 +835,8 @@ try {
     }
 
     /* длинные подписи на шкале приоритетов не вылезают за край */
-    .pchip { max-width: calc(100% - 16px); overflow: hidden; text-overflow: ellipsis; }
+    .prio-scale { height: auto !important; display: flex; flex-wrap: wrap; gap: 6px; padding: 10px; }
+    .pchip { position: static; transform: none; max-width: 100%; white-space: normal; }
   }
 
   @media (max-width: 420px) {
@@ -943,6 +953,7 @@ try {
       <div class="card acard" id="ac-light_sensor"></div>
       <div class="card acard" id="ac-motion"></div>
       <div class="card acard" id="ac-schedule"></div>
+      <div class="card acard" id="ac-sequence"></div>
     </div>
     <div class="savebar" id="saveBar">
       <span class="sb-t" id="sbText">Изменений нет</span>
@@ -1170,6 +1181,11 @@ function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<':
 const hex = (r, g, b) => '#' + [r, g, b].map(v => (v | 0).toString(16).padStart(2, '0')).join('');
 const rgb = h => ({ r: parseInt(h.substr(1, 2), 16), g: parseInt(h.substr(3, 2), 16), b: parseInt(h.substr(5, 2), 16) });
 const clone = o => JSON.parse(JSON.stringify(o));
+const clampNum = (v, min, max, def) => {
+  if (v == null || v === '') return def;
+  const n = +v;
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
+};
 function fmtBytes(n) {
   if (n == null) return '—';
   if (n >= 1048576) return (n / 1048576).toFixed(2) + ' МБ';
@@ -1388,6 +1404,13 @@ function modeOptions(sel) {
   if (sel != null && !modes.some(x => x.id_mode === sel)) html += `<option value="${sel}" selected>${sel} — нет на устройстве</option>`;
   return html;
 }
+// для последовательности ручной режим (253) не подходит
+function seqModeOptions(sel) {
+  const list = modes.filter(x => x.id_mode !== 253);
+  let html = list.map(x => `<option value="${x.id_mode}" ${x.id_mode === sel ? 'selected' : ''}>${x.id_mode} — ${esc(x.name)}</option>`).join('');
+  if (sel != null && !list.some(x => x.id_mode === sel)) html += `<option value="${sel}" selected>${sel} — нет на устройстве</option>`;
+  return html;
+}
 // раскрашивает кружок-превью (.prev) под режим: радуга крутится, скрипты пульсируют, 255 — погашен
 function applyPreview(el, mode, c, bright = 100, speed = 50) {
   if (!el) return '';                                  // защита: элемент не найден — без падения
@@ -1442,7 +1465,7 @@ async function loadLed() {
 }
 
 function hasAutomations() {
-  return !!(lastState && (lastState.button || lastState.light_sensor || lastState.schedule || lastState.motion)) || !!(cfgOrig && (cfgOrig.button || cfgOrig.light_sensor || cfgOrig.schedule || cfgOrig.motion));
+  return !!(lastState && (lastState.button || lastState.light_sensor || lastState.schedule || lastState.motion || lastState.sequence)) || !!(cfgOrig && (cfgOrig.button || cfgOrig.light_sensor || cfgOrig.schedule || cfgOrig.motion || cfgOrig.sequence));
 }
 
 function renderModeChoice() {
@@ -1698,6 +1721,12 @@ function renderHomeAutos() {
         what = `сегодня ${intervals.length} интервалов`;
       }
       ledInfo2 = intervals[0] && intervals[0].led;
+    } else if (k === 'sequence') {
+      const steps = c.steps || [];
+      const total = steps.reduce((sum, s) => sum + (+s.time || 0), 0);
+      when = cycleLabel(c.count_repeat ?? 1);
+      what = steps.length ? `${steps.length} шагов · ${human(total)}` : 'нет шагов';
+      ledInfo2 = steps[0] || { mode: 254 };
     } else {
       const a = c.action || {}, t = a.time;
       when = t ? `${hm(t.start)}–${hm(t.end)}` : 'круглосуточно';
@@ -2300,6 +2329,17 @@ $('fText').addEventListener('keydown', e => {
 // ---------- автоматика ----------
 // cfgOrig — как лежит на устройстве, cfg — рабочая копия, которую правят поля.
 // Неизвестные поля конфига сохраняются: правим только свои ключи поверх загруженного объекта.
+const MAX_SEQ_STEPS = 10;
+const MAX_SEQ_TIME = 3600;
+const MAX_SEQ_CYCLES = 100;
+const DEFAULT_SEQ_STEP = { mode: 1, brightness: 80, speed: 50, time: 30, r: 255, g: 255, b: 255 };
+const ruPlural = (n, one, few, many) => {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+};
+const cycleLabel = n => n === 0 ? 'бесконечно' : n === 1 ? '1 раз' : `${n} ${ruPlural(n, 'цикл', 'цикла', 'циклов')}`;
 const AUTO = {
   button: {
     title: 'Кнопка', icon: '🔘',
@@ -2320,6 +2360,10 @@ const AUTO = {
   schedule: {
     title: 'Расписание', icon: '⏰',
     defaults: { is_active: true, priority: 15, days: [] }
+  },
+  sequence: {
+    title: 'Последовательность', icon: '🎬',
+    defaults: { is_active: true, priority: 18, count_repeat: 1, steps: [DEFAULT_SEQ_STEP] }
   }
 };
 const ADC_MAX = 4095;
@@ -2368,6 +2412,25 @@ function nowMinutes() {
 function autoStatus(k) {
   const manual = ledInfo && ledInfo.settings.manual;
   if (!cfgOrig || !cfgOrig[k]) return { txt: 'новая', cls: 'badge warn' };
+  if (k === 'sequence') {
+    const s = lastState && lastState.sequence;
+    const cc = cfg[k] || (cfgOrig && cfgOrig[k]) || {};
+    if (cc.is_active === false) return { txt: 'выключена', cls: 'badge' };
+
+    const noDraftChange = cfgOrig && cfgOrig.sequence &&
+      cc.is_active === cfgOrig.sequence.is_active;
+    if (s && s.active === false && noDraftChange && cc.is_active !== false) {
+      return { txt: 'выключена', cls: 'badge' };
+    }
+
+    const unsaved = !cfgOrig || !cfgOrig.sequence ||
+      cc.is_active !== cfgOrig.sequence.is_active;
+    if (unsaved) return { txt: 'не сохранено', cls: 'badge warn' };
+
+    if (manual) return { txt: 'на паузе', cls: 'badge warn' };
+    if (s && s.running) return { txt: 'работает', cls: 'badge on' };
+    return { txt: 'ожидает', cls: 'badge' };
+  }
   if (cfg[k].is_active === false) return { txt: 'выкл', cls: 'badge' };
   if (manual) return { txt: 'на паузе', cls: 'badge warn' };
   if (!lastState) return { txt: '…', cls: 'badge' };
@@ -2406,6 +2469,31 @@ function normalize(k) {
         iv.led.brightness = iv.led.brightness ?? 80;
         iv.led.color = iv.led.color || { r: 255, g: 180, b: 80 };
       });
+    });
+    return;
+  }
+  if (k === 'sequence') {
+    c.priority = c.priority ?? d.priority;
+    c.count_repeat = clampNum(c.count_repeat, 0, MAX_SEQ_CYCLES, 1);
+    delete c.repeat;
+    const arr = Array.isArray(c.steps) ? c.steps : [];
+    c.steps = arr.slice(0, MAX_SEQ_STEPS).map(s => {
+      const step = Object.assign({}, s);
+      if (step.color && typeof step.color === 'object') {
+        if (step.r == null) step.r = step.color.r;
+        if (step.g == null) step.g = step.color.g;
+        if (step.b == null) step.b = step.color.b;
+        delete step.color;
+      }
+      step.mode = clampNum(step.mode, 0, 255, 254);
+      if (step.mode === 0) step.mode = 255;
+      step.brightness = clampNum(step.brightness, 0, 100, 80);
+      step.speed = clampNum(step.speed, 0, 100, 50);
+      step.time = clampNum(step.time, 1, MAX_SEQ_TIME, 30);
+      step.r = clampNum(step.r, 0, 255, 255);
+      step.g = clampNum(step.g, 0, 255, 255);
+      step.b = clampNum(step.b, 0, 255, 255);
+      return step;
     });
     return;
   }
@@ -2449,6 +2537,9 @@ function cardHtml(k) {
 
   if (k === 'schedule') {
     return acHead + scheduleCardHtml();
+  }
+  if (k === 'sequence') {
+    return acHead + sequenceCardHtml();
   }
 
   const a = cfg[k].action, t = a.time, p = k + '.action.led';
@@ -2529,6 +2620,104 @@ function cardHtml(k) {
       </div>
       <div class="row mt"><button class="btn sm" data-try="${k}"><i data-ic="play"></i>Проверить на ленте</button></div>
     </div>`;
+}
+
+function sequenceCardHtml() {
+  const s = cfg.sequence;
+  const steps = s.steps || [];
+  const count = s.count_repeat ?? 1;
+  const rows = steps.length
+    ? steps.map((step, i) => sequenceRowHtml(i, step)).join('')
+    : '<div class="muted small" style="padding:10px 0">Пока нет шагов.</div>';
+  const countButtons = [0, 1, 5, 10]
+    .map(n => `<button class="chip ${count === n ? 'sel' : ''}" data-seq-count="${n}">${n === 0 ? '∞' : n}</button>`)
+    .join('');
+
+  return `<div class="grp">
+    <div class="grp-t">Приоритет <span class="big" data-show="sequence.priority"></span></div>
+    <input type="range" min="0" max="255" data-k="sequence.priority" style="width:100%">
+  </div>
+  <div class="grp">
+    <div class="grp-t">Количество циклов <span class="muted small" data-seq-count-label>${cycleLabel(count)}</span></div>
+    <div class="row">
+      <label class="f" style="margin:0;flex:1"><span>Циклов</span><input type="number" min="0" max="${MAX_SEQ_CYCLES}" data-k="sequence.count_repeat"></label>
+      <div class="chips">${countButtons}</div>
+    </div>
+    <div class="muted small">0 — бесконечно, 1 — один раз, 2…${MAX_SEQ_CYCLES} — количество полных проходов.</div>
+    <div class="muted small" data-seq-status></div>
+  </div>
+  <div class="grp">
+    <div class="grp-t">Шаги <span class="muted small">${steps.length} из ${MAX_SEQ_STEPS}</span></div>
+    <div data-seq-list>${rows}</div>
+    <div class="row mt">
+      <button class="btn sm" data-seq-add="1" ${steps.length >= MAX_SEQ_STEPS ? 'disabled' : ''}><i data-ic="plus"></i>добавить шаг</button>
+    </div>
+    <div class="muted small">Цвет применяется при старте шага и не сохраняется в NVS. Время — 1…${MAX_SEQ_TIME} с.</div>
+  </div>`;
+}
+
+function sequenceRowHtml(i, step) {
+  const attrs = f => `data-seq-index="${i}" data-seq-field="${f}"`;
+  const color = hex(step.r, step.g, step.b);
+  return `<div class="iv-row seq-row" data-seq-row="${i}">
+    <div class="iv-line">
+      <b class="muted">${i + 1}</b>
+      <select ${attrs('mode')} title="эффект">${seqModeOptions(step.mode)}</select>
+      <input type="color" ${attrs('color')} value="${color}" title="цвет" style="width:36px;height:30px">
+      <button class="btn sm ghost" data-seq-rm="${i}" title="удалить шаг">✕</button>
+    </div>
+    <div class="iv-line">
+      <label class="iv-sl"><span>Ярк.</span><input type="range" min="0" max="100" ${attrs('brightness')} value="${step.brightness}"><b class="val">${step.brightness}</b></label>
+      <label class="iv-sl"><span>Скор.</span><input type="range" min="0" max="100" ${attrs('speed')} value="${step.speed}"><b class="val">${step.speed}</b></label>
+      <label class="iv-sl"><span style="width:auto">Время</span><input type="number" class="num" min="1" max="${MAX_SEQ_TIME}" ${attrs('time')} value="${step.time}" style="width:72px"><span class="muted small">с</span></label>
+    </div>
+  </div>`;
+}
+
+function updateSequenceCard(card) {
+  const c = cfg.sequence;
+  if (!c) return;
+
+  const s = lastState && lastState.sequence;
+
+  // Устройство само выключило разовую/конечную последовательность после завершения.
+  // Синхронизируем тумблер только если пользователь не менял is_active в черновике.
+  if (s && s.active === false && c.is_active !== false &&
+      cfgOrig && cfgOrig.sequence &&
+      c.is_active === cfgOrig.sequence.is_active) {
+    c.is_active = false;
+    cfgOrig.sequence.is_active = false;
+    const toggle = card.querySelector('[data-active="sequence"]');
+    if (toggle) toggle.checked = false;
+  }
+
+  card.querySelectorAll('[data-seq-count]').forEach(b => {
+    b.classList.toggle('sel', +b.dataset.seqCount === c.count_repeat);
+  });
+
+  const countLabel = card.querySelector('[data-seq-count-label]');
+  if (countLabel) countLabel.textContent = cycleLabel(c.count_repeat);
+
+  const status = card.querySelector('[data-seq-status]');
+  if (status) {
+    const draftActive = c.is_active !== false;
+    const unsaved = !cfgOrig || !cfgOrig.sequence ||
+      c.is_active !== cfgOrig.sequence.is_active;
+
+    if (!draftActive) {
+      status.textContent = 'Выключена';
+    } else if (unsaved) {
+      status.textContent = 'Включится после сохранения и перезагрузки';
+    } else if (s && s.running) {
+      status.textContent = 'Работает';
+    } else {
+      status.textContent = 'Ожидает запуска';
+    }
+  }
+
+  card.querySelectorAll('[data-seq-row]').forEach(row => {
+    row.classList.toggle('cur', !!s && s.running && +row.dataset.seqRow === s.step - 1);
+  });
 }
 
 function scheduleCardHtml() {
@@ -2693,6 +2882,11 @@ function updateAuto() {
       return;
     }
 
+    if (k === 'sequence') {
+      updateSequenceCard(card);
+      return;
+    }
+
     const a = c.action, t = a.time, p = k + '.action.led';
 
     // время
@@ -2799,8 +2993,12 @@ $('autoSec').addEventListener('input', e => {
   const el = e.target, d = el.dataset;
   try {
     if (d.k) {
-      const v = inputValue(el);
+      let v = inputValue(el);
       if (v === null || el.value === '') return;
+      if (d.k === 'sequence.count_repeat') {
+        v = clampNum(v, 0, MAX_SEQ_CYCLES, 1);
+        el.value = v;
+      }
       setPath(cfg, d.k, v);
     } else if (d.time) {
       const a = cfg[d.time].action;
@@ -2836,6 +3034,23 @@ $('autoSec').addEventListener('input', e => {
         const shown = el.closest('.iv-sl') && el.closest('.iv-sl').querySelector('.val');
         if (shown) shown.textContent = el.value;
       }
+    } else if (d.seqIndex != null && d.seqField) {
+      const step = cfg.sequence && cfg.sequence.steps && cfg.sequence.steps[+d.seqIndex];
+      if (!step) return;
+      if (d.seqField === 'color') {
+        const c = rgb(el.value);
+        step.r = c.r;
+        step.g = c.g;
+        step.b = c.b;
+      } else {
+        const v = inputValue(el);
+        if (v === null) return;
+        if (d.seqField === 'time') step.time = clampNum(v, 1, MAX_SEQ_TIME, 30);
+        else if (d.seqField === 'brightness' || d.seqField === 'speed') step[d.seqField] = clampNum(v, 0, 100, 0);
+        else step[d.seqField] = v;
+        const shown = el.closest('.iv-sl') && el.closest('.iv-sl').querySelector('.val');
+        if (shown) shown.textContent = step[d.seqField];
+      }
     } else if (d.active) {
       if (cfg[d.active]) cfg[d.active].is_active = el.checked;
     } else return;
@@ -2859,6 +3074,23 @@ $('autoSec').addEventListener('click', async e => {
     updateAuto();
   }
   else if (d.repeat) { cfg.button.action.repeat = d.repeat; updateAuto(); }
+  else if (d.seqAdd) {
+    if (!cfg.sequence) return;
+    cfg.sequence.steps = cfg.sequence.steps || [];
+    if (cfg.sequence.steps.length >= MAX_SEQ_STEPS) return toast('Максимум ' + MAX_SEQ_STEPS + ' шагов', 'warn');
+    cfg.sequence.steps.push(clone(DEFAULT_SEQ_STEP));
+    renderAuto();
+  }
+  else if (d.seqRm != null) {
+    if (!cfg.sequence) return;
+    cfg.sequence.steps.splice(+d.seqRm, 1);
+    renderAuto();
+  }
+  else if (d.seqCount != null) {
+    if (!cfg.sequence) return;
+    cfg.sequence.count_repeat = clampNum(+d.seqCount, 0, MAX_SEQ_CYCLES, 1);
+    updateAuto();
+  }
   else if (d.mhold != null) { cfg.motion.action.hold = +d.mhold; updateAuto(); }
   else if (d.mladd) { cfg.motion.action.light_sensor = { dark: 300, light: 500 }; renderAuto(); }
   else if (d.mlrm) { delete cfg.motion.action.light_sensor; renderAuto(); }
@@ -2985,6 +3217,22 @@ function validateConfig() {
       });
       return;
     }
+    if (k === 'sequence') {
+      const steps = c.steps || [];
+      if (!(c.count_repeat >= 0 && c.count_repeat <= MAX_SEQ_CYCLES)) errs.push(`${T}: количество циклов 0…${MAX_SEQ_CYCLES}`);
+      if (steps.length === 0) errs.push(`${T}: добавь хотя бы один шаг`);
+      if (steps.length > MAX_SEQ_STEPS) errs.push(`${T}: максимум ${MAX_SEQ_STEPS} шагов`);
+      steps.forEach((s, i) => {
+        if (!(s.mode >= 0 && s.mode <= 255) || s.mode === 253) errs.push(`${T}: шаг ${i + 1} — выбери эффект`);
+        if (s.brightness < 0 || s.brightness > 100) errs.push(`${T}: шаг ${i + 1} — яркость 0…100`);
+        if (s.speed < 0 || s.speed > 100) errs.push(`${T}: шаг ${i + 1} — скорость 0…100`);
+        if (s.time < 1 || s.time > MAX_SEQ_TIME) errs.push(`${T}: шаг ${i + 1} — время 1…${MAX_SEQ_TIME} с`);
+        ['r', 'g', 'b'].forEach(ch => {
+          if (s[ch] < 0 || s[ch] > 255) errs.push(`${T}: шаг ${i + 1} — цвет 0…255`);
+        });
+      });
+      return;
+    }
     const led = c.action.led;
     ['mode', 'speed', 'brightness'].forEach(f => {
       if (f === 'mode') { if (!(led.mode >= 0)) errs.push(`${T}: ${f} должен быть числом`); return; }
@@ -3015,6 +3263,22 @@ async function saveConfig() {
       is_active: cfg.schedule.is_active !== false,
       priority: cfg.schedule.priority,
       days: cfg.schedule.days || []
+    };
+  }
+  if (cfg.sequence) {
+    body.sequence = {
+      is_active: cfg.sequence.is_active !== false,
+      priority: cfg.sequence.priority,
+      count_repeat: +cfg.sequence.count_repeat,
+      steps: (cfg.sequence.steps || []).map(s => ({
+        mode: +s.mode,
+        brightness: +s.brightness,
+        speed: +s.speed,
+        time: +s.time,
+        r: +s.r,
+        g: +s.g,
+        b: +s.b
+      }))
     };
   }
   // лимит тела запроса на устройстве — 8 КБ (getjson в helper_server.cpp)

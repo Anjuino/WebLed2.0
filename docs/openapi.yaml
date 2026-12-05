@@ -238,6 +238,7 @@ paths:
                     button: { applied: true, holding: true, remaining_sec: 135 }
                     light_sensor: { value: 1234, is_dark: false, applied: false }
                     schedule: { applied: false }
+                    sequence: { active: true, running: true, count_repeat: 5, cycles_done: 1, remaining_cycles: 4, steps: 3, step: 2, remaining_sec: 17 }
                 config:
                   summary: "?config="
                   value:
@@ -283,6 +284,17 @@ paths:
                         intervals:
                           - { start: { hour: 9, minute: 0 }, stop: { hour: 23, minute: 0 }, led: { mode: 3, speed: 50, brightness: 80, color: { r: 255, g: 120, b: 40 } } }
                           - { start: { hour: 23, minute: 0 }, stop: { hour: 6, minute: 0 }, led: { mode: 255 } }
+              sequence:
+                summary: Последовательность из трёх эффектов по 30 секунд
+                value:
+                  sequence:
+                    is_active: true
+                    priority: 18
+                    count_repeat: 1
+                    steps:
+                      - { mode: 1, brightness: 80, speed: 50, time: 30, r: 255, g: 255, b: 255 }
+                      - { mode: 2, brightness: 80, speed: 60, time: 30, r: 255, g: 120, b: 0 }
+                      - { mode: 3, brightness: 70, speed: 40, time: 30, r: 255, g: 80, b: 0 }
       responses:
         "200":
           description: "`status: true` — сохранено, перезагрузка; `status: false` — запись в NVS не удалась"
@@ -743,7 +755,7 @@ components:
       type: object
       description: Секции автоматик есть, если для них есть конфиг (в том числе при `is_active false`).
       properties:
-        current_owner: { type: string, description: "Кто держит ленту: button | light_sensor | schedule | motion | \"\" (никто или ручной режим)" }
+        current_owner: { type: string, description: "Кто держит ленту: button | light_sensor | schedule | motion | sequence | \"\" (никто или ручной режим)" }
         button:
           type: object
           properties:
@@ -769,6 +781,17 @@ components:
             light: { type: integer, description: "Показание света (только если задан блок light_sensor)" }
             is_dark: { type: boolean, description: "Решение с гистерезисом (только если задан блок light_sensor)" }
             last_light: { type: integer, description: "Значение света, по которому принято решение на последнем движении (-1 — движений ещё не было)" }
+        sequence:
+          type: object
+          properties:
+            active: { type: boolean, description: "Включена ли последовательность" }
+            running: { type: boolean, description: "Выполняется ли она сейчас" }
+            count_repeat: { type: integer, minimum: 0, maximum: 100, description: "0 — бесконечно, 1 — раз, 2..100 — проходов" }
+            cycles_done: { type: integer, description: "Сколько полных проходов уже завершено" }
+            remaining_cycles: { type: integer, description: "Сколько проходов осталось (для конечного числа)" }
+            steps: { type: integer, description: "Всего шагов" }
+            step: { type: integer, description: "Текущий шаг с 1; 0 — не выполняется" }
+            remaining_sec: { type: integer, description: "Секунд до следующего шага" }
 
     # ---------- автоматика
     TimeWindow:
@@ -863,6 +886,32 @@ components:
           type: array
           maxItems: 7
           items: { $ref: "#/components/schemas/ScheduleDay" }
+    SequenceStep:
+      type: object
+      properties:
+        mode: { type: integer, minimum: 1, maximum: 255, description: "id эффекта; 255 — выключить ленту" }
+        brightness: { type: integer, minimum: 0, maximum: 100 }
+        speed: { type: integer, minimum: 0, maximum: 100 }
+        time: { type: integer, minimum: 1, maximum: 3600, description: "Секунд на шаг" }
+        r: { type: integer, minimum: 0, maximum: 255, default: 255, description: "Красный 0..255" }
+        g: { type: integer, minimum: 0, maximum: 255, default: 255, description: "Зелёный 0..255" }
+        b: { type: integer, minimum: 0, maximum: 255, default: 255, description: "Синий 0..255" }
+    SequenceConfig:
+      type: object
+      description: |
+        Список эффектов, выполняемых по очереди. Не зависит от реального времени.
+        `count_repeat: 0` — бесконечно, лента удерживается.
+        `count_repeat: 1` — один проход, затем `release()` и `is_active: false` в NVS.
+        `count_repeat: 2..100` — столько полных проходов, затем `release()` и `is_active: false`.
+        Текущий шаг и счётчик проходов в NVS не сохраняются: после перезагрузки старт с первого.
+      properties:
+        is_active: { type: boolean, default: true }
+        priority: { type: integer, minimum: 0, maximum: 255, default: 18 }
+        count_repeat: { type: integer, minimum: 0, maximum: 100, default: 1, description: "0 — бесконечно, 1 — один раз, 2..100 — количество полных проходов" }
+        steps:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/SequenceStep" }
     AutomationConfig:
       type: object
       description: Каждая секция опциональна. Нет секции в GET ?config — автоматика не настроена
@@ -871,6 +920,7 @@ components:
         light_sensor: { $ref: "#/components/schemas/LightSensorConfig" }
         schedule: { $ref: "#/components/schemas/ScheduleConfig" }
         motion: { $ref: "#/components/schemas/MotionConfig" }
+        sequence: { $ref: "#/components/schemas/SequenceConfig" }
 
     # ---------- сеть
     NetworkInfo:

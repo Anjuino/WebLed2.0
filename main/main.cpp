@@ -120,6 +120,7 @@ extern "C" void app_main ()
   if (xTaskCreate(factory_reset_task, "factory_reset", 3 * 1024, nullptr, 2, nullptr) != pdPASS) {
     ESP_LOGE(TAG, "failed to start factory reset task");
   }
+  vTaskDelay(100);
 
   check_app();
 
