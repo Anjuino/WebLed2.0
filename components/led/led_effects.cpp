@@ -601,25 +601,41 @@ static void color_fade(led *self, void *)
   self->wait(20);
 }
 
-// гирлянда: каждый светодиод «дышит» сам по себе, в своём ритме
+// гирлянда: каждый светодиод «дышит» сам по себе, в своём ритме,
+// с личной максимальной яркостью и тёмной паузой (как в новогодней)
 static void garland(led *self, void *)
 {
   static std::vector<uint16_t> ph;
-  static std::vector<uint8_t> steps;
+  static std::vector<uint8_t> steps, amp, offi;
   uint16_t count = self->get_count_led();
 
   if (ph.size() != count) {
     ph.assign(count, 0);
     steps.assign(count, 0);
+    amp.assign(count, 0);
+    offi.assign(count, 0);
     for (uint16_t i = 0; i < count; i++) {
       ph[i] = rnd(512);
-      steps[i] = 1 + rnd(3);
+      steps[i] = 1 + rnd(2);
+      amp[i] = 140 + rnd(116);   // у каждого своя максимальная яркость
+      offi[i] = rnd(110);        // и своя длительность тёмной паузы
     }
   }
 
   for (uint16_t i = 0; i < count; i++) {
     uint16_t tri = ph[i] < 256 ? ph[i] : 511 - ph[i];
-    set_level(self, i, tri * tri / 255);
+    uint16_t d = tri > offi[i] ? tri - offi[i] : 0;        // сначала посидеть погасшим
+
+    // та же кривая, что в новогодней: почти квадрат, но с мягким пиком
+    uint32_t x = (uint32_t)d * 255 / (255 - offi[i]);
+    uint32_t x2 = x * x / 255;
+    uint32_t x6 = x2 * x2 / 255 * x2 / 255;
+    uint32_t s = x2 + 2 * x6 * (255 - x) / 255;
+
+    uint8_t lvl = (uint8_t)s;
+    lvl = (uint8_t)((uint16_t)lvl * amp[i] / 255);
+
+    set_level(self, i, lvl);
     ph[i] = (ph[i] + steps[i]) % 512;
   }
   self->show();
