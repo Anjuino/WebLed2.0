@@ -1,4 +1,5 @@
 #include "i_button.h"
+#include "i_sequence.h"
 #include "device.h"
 #include "esp_log.h"
 #include <cinttypes>
@@ -6,6 +7,18 @@
 #include <string>
 
 static const char *TAG = "i_button";
+
+// Последовательность создаётся в device после кнопки, поэтому ищем её
+// в общем пуле при каждом нажатии, а не кэшируем указатель.
+static i_sequence *find_sequence(device *dev) {
+  if (!dev || !dev->automations_ready) return nullptr;
+  for (auto &item : dev->automations) {
+    if (item && item->get_name() == "sequence") {
+      return static_cast<i_sequence*>(item.get());
+    }
+  }
+  return nullptr;
+}
 
 i_button::i_button(device *_dev) : Automation(_dev) {
   priority = 20;
@@ -53,6 +66,17 @@ void i_button::from_json(cJSON *json) {
 
   cJSON *action = cJSON_GetObjectItem(json, "action");
   if(action) {
+    cJSON *j_command = cJSON_GetObjectItem(action, "command");
+    if (cJSON_IsString(j_command)) {
+      if (strcmp(j_command->valuestring, "sequence_toggle") == 0) {
+        command = command_t::sequence_toggle;
+      } else if (strcmp(j_command->valuestring, "led") == 0) {
+        command = command_t::led;
+      } else {
+        ESP_LOGW(TAG, "неизвестный command \"%s\", оставляю led", j_command->valuestring);
+      }
+    }
+
     cJSON *j_hold = cJSON_GetObjectItem(action, "hold");
     if (cJSON_IsNumber(j_hold) && j_hold->valueint >= 0) {
       // 0 — держать до повторного нажатия; больше MAX_HOLD_SEC — ограничиваем
@@ -117,6 +141,14 @@ void i_button::from_json(cJSON *json) {
 }
 
 void i_button::start() {
+  if (command == command_t::sequence_toggle) {
+    if (!btn.init(pin, on_press_cb, this)) {
+      ESP_LOGE(TAG, "button init failed, pin %d", pin);
+    }
+    ESP_LOGI(TAG, "старт: кнопка запускает/останавливает последовательность");
+    return;
+  }
+
   // без таймера и с «продлить» ленту было бы не отпустить никогда — повтор обязан выключать
   if (hold == 0 && repeat == repeat_t::extend) {
     ESP_LOGW(TAG, "hold=0 (до повторного нажатия) с repeat=extend: использую release");
@@ -155,6 +187,47 @@ void i_button::stop_holding(const char *why) {
 
 void i_button::on_press() {
   xSemaphoreTake(lock, portMAX_DELAY);
+
+  if (command == command_t::sequence_toggle) {
+    if (!is_active) {
+      ESP_LOGI(TAG, "press: источник отключён, последовательность не трогаю");
+      xSemaphoreGive(lock);
+      return;
+    }
+    if (!in_active_time()) {
+      ESP_LOGI(TAG, "press: вне времени активности");
+      xSemaphoreGive(lock);
+      return;
+    }
+
+    i_sequence *seq = find_sequence(dev);
+    if (!seq) {
+      ESP_LOGW(TAG, "press: последовательность не настроена, игнор");
+      xSemaphoreGive(lock);
+      return;
+    }
+
+    // В ручном режиме engage() всё равно откажет — не создаём задачу зря.
+    // Остановить уже работающую последовательность при этом разрешаем.
+    if (!seq->is_running() && dev->is_manual()) {
+      ESP_LOGI(TAG, "press: ручной режим, последовательность не запускаю");
+      xSemaphoreGive(lock);
+      return;
+    }
+
+    // Кнопка не захватывает ленту: это делает сама последовательность
+    // своим приоритетом. Старт/стоп — только в RAM.
+    if (seq->is_running()) {
+      ESP_LOGI(TAG, "press: останавливаю последовательность");
+      seq->stop_now();
+    } else {
+      ESP_LOGI(TAG, "press: запускаю последовательность");
+      seq->start_now();
+    }
+
+    xSemaphoreGive(lock);
+    return;
+  }
 
   // повтор, пока держим ленту: проверяем ДО окна времени и is_active — выключить нужно уметь
   // всегда (включил в 07:59, окно до 08:00 — в 08:01 кнопка всё равно должна погасить)

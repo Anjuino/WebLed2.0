@@ -36,6 +36,7 @@ class device {
 
   public:
     std::vector<std::unique_ptr<Automation>> automations;   // пул
+    bool automations_ready = false;                         // конструктор закончил наполнять пул
     NVSProxy settings;
     sntp_time t_time;
     device();

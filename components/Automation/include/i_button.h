@@ -20,6 +20,14 @@ class i_button : public Automation {
     };
     repeat_t repeat = repeat_t::extend;
 
+    // Что делает кнопка вообще: показать эффект или переключить последовательность.
+    // В режиме sequence_toggle кнопка ленту не захватывает и hold/repeat не использует.
+    enum class command_t : uint8_t {
+      led,                             // обычное поведение: показать эффект
+      sequence_toggle,                 // запуск/остановка последовательности
+    };
+    command_t command = command_t::led;
+
     static constexpr uint32_t REPEAT_GUARD_MS = 500;   // повтор быстрее — случайный двойной клик, игнор
     TickType_t press_tick = 0;         // когда кнопка захватила ленту
 

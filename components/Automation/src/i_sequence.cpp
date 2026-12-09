@@ -9,6 +9,7 @@ static const char *TAG = "i_sequence";
 i_sequence::i_sequence(device *_dev) : Automation(_dev) {
   priority = 18;          // выше датчиков/расписания, ниже кнопки
   name = "sequence";
+  ctrl_lock = xSemaphoreCreateMutex();
 }
 
 i_sequence::~i_sequence() {
@@ -137,33 +138,112 @@ void i_sequence::get_state(cJSON *json) {
 }
 
 void i_sequence::start() {
-  if (task_handle) return;
+  xSemaphoreTake(ctrl_lock, portMAX_DELAY);
+  if (task_active.load()) {
+    xSemaphoreGive(ctrl_lock);
+    return;
+  }
 
   ESP_LOGI(TAG, "старт: шагов=%u, циклов=%u, активно=%d",
            (unsigned)items.size(), (unsigned)count_repeat, is_active);
 
   if (!is_active || items.empty()) {
     ESP_LOGI(TAG, "не запускаю: выключено или пустой список");
+    xSemaphoreGive(ctrl_lock);
     return;
   }
 
+  stop_requested = false;
   cycles_done = 0;
+  task_active = true;
   BaseType_t ok = xTaskCreate(
       task_entry, "sequence", 6 * 1024, this, 5, &task_handle);
 
   if (ok != pdPASS) {
+    task_active = false;
     task_handle = nullptr;
     ESP_LOGE(TAG, "не удалось создать задачу");
   }
+  xSemaphoreGive(ctrl_lock);
+}
+
+void i_sequence::start_now() {
+  if (items.empty()) {
+    ESP_LOGW(TAG, "старт по кнопке: нет шагов, игнор");
+    return;
+  }
+
+  xSemaphoreTake(ctrl_lock, portMAX_DELAY);
+  if (task_active.load()) {
+    xSemaphoreGive(ctrl_lock);
+    return;
+  }
+
+  // Включаем в RAM только на этот запуск. В NVS не пишем: кнопка может
+  // нажиматься часто, а после перезагрузки должно остаться сохранённое значение.
+  is_active = true;
+  stop_requested = false;
+  cycles_done = 0;
+  current = 0;
+  deadline = 0;
+  running = false;
+  task_active = true;
+
+  BaseType_t ok = xTaskCreate(
+      task_entry, "sequence", 6 * 1024, this, 5, &task_handle);
+  if (ok != pdPASS) {
+    task_active = false;
+    task_handle = nullptr;
+    ESP_LOGE(TAG, "старт по кнопке: не удалось создать задачу");
+  } else {
+    ESP_LOGI(TAG, "старт по кнопке");
+  }
+  xSemaphoreGive(ctrl_lock);
+}
+
+void i_sequence::stop_now() {
+  xSemaphoreTake(ctrl_lock, portMAX_DELAY);
+  if (!task_active.load() || !task_handle) {
+    xSemaphoreGive(ctrl_lock);
+    ESP_LOGI(TAG, "стоп по кнопке: уже не работает");
+    return;
+  }
+
+  stop_requested = true;
+  xTaskNotifyGive(task_handle);   // разбудить задачу, если она спит в шаге
+  xSemaphoreGive(ctrl_lock);
+  ESP_LOGI(TAG, "стоп по кнопке");
+}
+
+void i_sequence::toggle_now() {
+  if (task_active.load()) stop_now();
+  else start_now();
+}
+
+void i_sequence::mark_task_finished() {
+  xSemaphoreTake(ctrl_lock, portMAX_DELAY);
+  task_active = false;
+  task_handle = nullptr;
+  stop_requested = false;
+  xSemaphoreGive(ctrl_lock);
+}
+
+bool i_sequence::wait_step(TickType_t ticks) {
+  if (ticks == 0) ticks = 1;
+  // Уведомление от stop_now() будит задачу до истечения шага.
+  // pdTRUE сбрасывает счётчик: повторные уведомления не «копятся».
+  return ulTaskNotifyTake(pdTRUE, ticks) != 0;
 }
 
 void i_sequence::task() {
   if (!is_active || items.empty()) {
     running = false;
-    task_handle = nullptr;
+    mark_task_finished();
     vTaskDelete(nullptr);
     return;
   }
+
+  running = true;
 
   for (;;) {
     for (size_t i = 0; i < items.size(); ++i) {
@@ -171,9 +251,18 @@ void i_sequence::task() {
         stop_task("выключено");
         return;
       }
+      if (stop_requested.load()) {
+        stop_task("остановлено кнопкой");
+        return;
+      }
 
       if (!dev->engage(this)) {
         stop_task("лента занята другим источником или ручным режимом");
+        return;
+      }
+
+      if (stop_requested.load()) {
+        stop_task("остановлено кнопкой");
         return;
       }
 
@@ -184,7 +273,10 @@ void i_sequence::task() {
       if (ticks == 0) ticks = 1;
 
       deadline = xTaskGetTickCount() + ticks;
-      vTaskDelay(ticks);
+      if (wait_step(ticks)) {
+        stop_task("остановлено кнопкой");
+        return;
+      }
     }
 
     cycles_done++;
@@ -222,7 +314,7 @@ void i_sequence::finish_success() {
 
   running = false;
   deadline = 0;
-  task_handle = nullptr;
+  mark_task_finished();
   vTaskDelete(nullptr);
 }
 
@@ -233,7 +325,7 @@ void i_sequence::stop_task(const char *why) {
 
   running = false;
   deadline = 0;
-  task_handle = nullptr;
+  mark_task_finished();
   vTaskDelete(nullptr);
 }
 

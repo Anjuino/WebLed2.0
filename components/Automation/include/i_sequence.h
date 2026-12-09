@@ -4,6 +4,7 @@
 #include "automation.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include <atomic>
 #include <vector>
 
@@ -27,16 +28,21 @@ class i_sequence : public Automation {
     uint8_t count_repeat = 1;   // 0 — бесконечно, 1 — один раз, 2..100 — циклов
 
     TaskHandle_t task_handle = nullptr;
+    std::atomic<bool> task_active{false};
     std::atomic<bool> running{false};
+    std::atomic<bool> stop_requested{false};
     std::atomic<size_t> current{0};
     std::atomic<uint16_t> cycles_done{0};
     std::atomic<TickType_t> deadline{0};
+    SemaphoreHandle_t ctrl_lock = nullptr;   // старт/стоп из задачи кнопки и завершение задачи
 
     static void task_entry(void *arg) { static_cast<i_sequence*>(arg)->task(); }
     void task();
     void apply_step();
     void finish_success();
     void stop_task(const char *why);
+    void mark_task_finished();
+    bool wait_step(TickType_t ticks);
     bool persist_active(bool active);
 
   public:
@@ -46,6 +52,14 @@ class i_sequence : public Automation {
     void from_json(cJSON *json) override;
     void get_state(cJSON *json) override;
     void start() override;
+
+    // Управление последовательностью по нажатию кнопки. Старт/стоп меняют
+    // только RAM-состояние: NVS не трогается, чтобы не изнашивать флеш.
+    bool is_running() const { return task_active.load(); }
+    bool has_steps() const { return !items.empty(); }
+    void start_now();
+    void stop_now();
+    void toggle_now();
 };
 
 #endif // I_SEQUENCE_H

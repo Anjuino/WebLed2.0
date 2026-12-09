@@ -516,6 +516,8 @@ try {
   .seg { display: inline-flex; padding: 3px; gap: 2px; background: var(--bg); border: 1px solid var(--line-2); border-radius: 11px; }
   .seg button { border: none; background: none; color: var(--muted); font: inherit; font-weight: 550; padding: 6px 14px; border-radius: 8px; cursor: pointer; }
   .seg button.active { background: var(--surface-3); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.4); }
+  .cmd-seg { display: flex; width: 100%; }
+  .cmd-seg button { flex: 1 1 0; min-width: 0; padding-left: 8px; padding-right: 8px; overflow-wrap: anywhere; }
   .mode-row .seg { flex: none; }
 
   .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 20px;
@@ -924,6 +926,14 @@ try {
       </div>
     </div>
 
+    <div class="card span2" id="seqRunCard" hidden>
+      <div class="card-h"><h3>Последовательность</h3><span class="badge" id="seqRunBadge"></span></div>
+      <div class="row between">
+        <span class="muted small" id="seqRunHint"></span>
+        <button class="btn primary" id="seqRunBtn" onclick="toggleSequenceRun()"><i data-ic="play"></i><span id="seqRunT">Запустить последовательность</span></button>
+      </div>
+    </div>
+
     <details class="card span2" id="pxCard">
       <summary class="card-h"><h3>Попиксельно</h3><span class="muted small" id="pxInfo"></span></summary>
       <div class="row">
@@ -1170,6 +1180,7 @@ const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/>',
   play: '<path d="m7 4 13 8-13 8z"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   file: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/>',
 };
@@ -1502,6 +1513,77 @@ function renderLed() {
   $('ledPowerT').textContent = s.mode === 255 ? 'Включить' : 'Выключить';
   renderModeChoice();
   buildStrip();
+  renderSequenceRun();
+}
+
+// Видимость и состояние кнопки запуска последовательности на странице «Лента».
+// Данные о работе берём из lastState, потому что кнопка меняет только RAM.
+function sequenceConfigured() {
+  const s = cfgOrig && cfgOrig.sequence;
+  return !!(s && Array.isArray(s.steps) && s.steps.length);
+}
+
+function renderSequenceRun() {
+  const card = $('seqRunCard');
+  if (!card) return;
+  const has = sequenceConfigured();
+  card.hidden = !has;
+  if (!has) return;
+
+  const s = lastState && lastState.sequence;
+  const running = !!(s && s.running);
+  const manual = !!(ledInfo && ledInfo.settings && ledInfo.settings.manual);
+  const automatic = cfgOrig && cfgOrig.sequence;
+  const autoOff = !!(automatic && automatic.is_active === false);
+
+  const badge = $('seqRunBadge');
+  badge.textContent = running ? 'работает' : 'остановлена';
+  badge.className = 'badge' + (running ? ' on' : '');
+
+  const btn = $('seqRunBtn');
+  btn.disabled = manual;
+  btn.classList.toggle('primary', !running);
+  btn.classList.toggle('danger', running);
+  const icon = btn.querySelector('i[data-ic]');
+  if (icon) {
+    icon.dataset.ic = running ? 'stop' : 'play';
+    icon.innerHTML = svg(icon.dataset.ic);
+  }
+  $('seqRunT').textContent = running ? 'Остановить последовательность' : 'Запустить последовательность';
+
+  const hint = $('seqRunHint');
+  if (manual) hint.textContent = 'Ручной режим включён — сначала верните управление автоматике.';
+  else if (running && autoOff) hint.textContent = 'Запущена вручную. Автозапуск при загрузке выключен.';
+  else if (autoOff) hint.textContent = 'Автозапуск при загрузке выключен. Запуск — вручную.';
+  else hint.textContent = 'Запуск и остановка не меняют сохранённые настройки.';
+}
+
+async function toggleSequenceRun() {
+  const s = lastState && lastState.sequence;
+  const action = s && s.running ? 'stop' : 'start';
+  const btn = $('seqRunBtn');
+  btn.disabled = true;
+  try {
+    const r = await api('POST', '/api/sequence', { action });
+    if (!r.ok) {
+      toast('Последовательность: ' + errText(r), 'err');
+      return;
+    }
+    if (!lastState) lastState = {};
+    lastState.sequence = lastState.sequence || {};
+    const nowRunning = r.data && typeof r.data.running === 'boolean'
+      ? r.data.running
+      : action === 'start';
+    lastState.sequence.running = nowRunning;
+    if (nowRunning) lastState.sequence.active = true;
+    renderSequenceRun();
+    renderHomeAutos();
+    if (cfgOrig) updateAuto();
+    // задача останавливается асинхронно — уточним состояние чуть позже
+    setTimeout(() => { if (booted && !document.hidden) loadState(); }, 600);
+  } finally {
+    renderSequenceRun();
+  }
 }
 
 let last409 = 0;
@@ -1727,6 +1809,13 @@ function renderHomeAutos() {
       when = cycleLabel(c.count_repeat ?? 1);
       what = steps.length ? `${steps.length} шагов · ${human(total)}` : 'нет шагов';
       ledInfo2 = steps[0] || { mode: 254 };
+    } else if (k === 'button' && ((c.action || {}).command === 'sequence_toggle')) {
+      const a = c.action || {}, t = a.time;
+      const seq = cfgOrig && cfgOrig.sequence;
+      const seqSteps = seq && Array.isArray(seq.steps) ? seq.steps : [];
+      when = t ? `${hm(t.start)}–${hm(t.end)}` : 'круглосуточно';
+      what = seqSteps.length ? 'запускает последовательность' : 'последовательность не настроена';
+      ledInfo2 = seqSteps[0] || null;
     } else {
       const a = c.action || {}, t = a.time;
       when = t ? `${hm(t.start)}–${hm(t.end)}` : 'круглосуточно';
@@ -1737,8 +1826,10 @@ function renderHomeAutos() {
     }
     const st = autoStatus(k);
     const mode = (ledInfo2 || {}).mode;
-    return `<a class="arow ${owner === k && c.is_active !== false ? 'owner' : ''}" href="#/auto"><div class="arow-ic">${A.icon}</div>
-      <div class="arow-b"><b>${A.title}</b><span>${esc(what)} · ${when} · «${esc(modeName(mode))}»</span></div>
+    const seqRunning = k === 'sequence' && lastState && lastState.sequence && lastState.sequence.running;
+    const isOwner = owner === k && (c.is_active !== false || seqRunning);
+    return `<a class="arow ${isOwner ? 'owner' : ''}" href="#/auto"><div class="arow-ic">${A.icon}</div>
+      <div class="arow-b"><b>${A.title}</b><span>${esc(what)} · ${when}${mode != null ? ` · «${esc(modeName(mode))}»` : ''}</span></div>
       <span class="${st.cls}">${st.txt}</span></a>`;
   }).join('');
 }
@@ -1763,7 +1854,11 @@ async function loadInfo() {
 let stateTimer = setInterval(() => {
   if (!authHeader || document.hidden || !booted || otaBusy) return;
   loadState().then(loadInfo);
-}, 30000);
+}, 10000);
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && authHeader && booted && !otaBusy) loadState().then(loadInfo);
+});
 
 // ---------- система ----------
 // «занято 156,8 КБ из 320,5 КБ · свободно 163,7 КБ · минимум свободного 158,9 КБ»
@@ -2343,7 +2438,7 @@ const cycleLabel = n => n === 0 ? 'бесконечно' : n === 1 ? '1 раз' 
 const AUTO = {
   button: {
     title: 'Кнопка', icon: '🔘',
-    defaults: { is_active: true, priority: 100, action: { hold: 180, repeat: 'extend',
+    defaults: { is_active: true, priority: 100, action: { command: 'led', hold: 180, repeat: 'extend',
       led: { mode: 254, speed: 50, brightness: 100, color: { r: 255, g: 255, b: 255 } } } }
   },
   light_sensor: {
@@ -2414,21 +2509,10 @@ function autoStatus(k) {
   if (!cfgOrig || !cfgOrig[k]) return { txt: 'новая', cls: 'badge warn' };
   if (k === 'sequence') {
     const s = lastState && lastState.sequence;
-    const cc = cfg[k] || (cfgOrig && cfgOrig[k]) || {};
-    if (cc.is_active === false) return { txt: 'выключена', cls: 'badge' };
-
-    const noDraftChange = cfgOrig && cfgOrig.sequence &&
-      cc.is_active === cfgOrig.sequence.is_active;
-    if (s && s.active === false && noDraftChange && cc.is_active !== false) {
-      return { txt: 'выключена', cls: 'badge' };
-    }
-
-    const unsaved = !cfgOrig || !cfgOrig.sequence ||
-      cc.is_active !== cfgOrig.sequence.is_active;
-    if (unsaved) return { txt: 'не сохранено', cls: 'badge warn' };
-
-    if (manual) return { txt: 'на паузе', cls: 'badge warn' };
+    // У последовательности нет тумблера в автоматике: показываем только
+    // реальное выполнение. is_active в NVS — невидимый флаг автозапуска.
     if (s && s.running) return { txt: 'работает', cls: 'badge on' };
+    if (manual) return { txt: 'на паузе', cls: 'badge warn' };
     return { txt: 'ожидает', cls: 'badge' };
   }
   if (cfg[k].is_active === false) return { txt: 'выкл', cls: 'badge' };
@@ -2499,6 +2583,9 @@ function normalize(k) {
   }
   if (c.priority == null) c.priority = d.priority;
   c.action = c.action || {};
+  if (k === 'button') {
+    c.action.command = c.action.command === 'sequence_toggle' ? 'sequence_toggle' : 'led';
+  }
   c.action.led = Object.assign({}, d.action.led, c.action.led);
   c.action.led.color = Object.assign({}, d.action.led.color, c.action.led.color);
   // раньше поля времени писались в c.start/c.end мимо action.time — переносим,
@@ -2529,9 +2616,12 @@ function cardHtml(k) {
   normalize(k);
 
   const active = cfg[k].is_active !== false;
+  // У последовательности нет тумблера: она запускается из раздела «Лента»
+  // или физической кнопкой, а is_active остаётся только флагом автозапуска.
+  const activeSwitch = k === 'sequence' ? '' : `<label class="sw" title="Включён"><input type="checkbox" data-active="${k}" ${active ? 'checked' : ''}><span></span></label>`;
   const acHead = `<div class="ac-head"><span class="ac-icon">${A.icon}</span><b>${A.title}</b>
       <span class="badge" data-badge="${k}"></span>
-      <label class="sw" title="Включён"><input type="checkbox" data-active="${k}" ${active ? 'checked' : ''}><span></span></label>
+      ${activeSwitch}
       <button class="btn icon ghost" data-remove="${k}" title="${cfgOrig && cfgOrig[k] ? 'Удалить конфиг с устройства (после сохранения)' : 'Не добавлять'}">✕</button>
       <button class="btn icon ghost fold-btn" data-fold="${k}" title="Свернуть / развернуть">▾</button></div>`;
 
@@ -2546,7 +2636,19 @@ function cardHtml(k) {
 
   let specific;
   if (k === 'button') {
-    specific = `<div class="grp">
+    const seqCmd = a.command === 'sequence_toggle';
+    const seqReady = !!(cfg.sequence && Array.isArray(cfg.sequence.steps) && cfg.sequence.steps.length);
+    const commandGroup = `<div class="grp">
+      <div class="grp-t">Что делает кнопка</div>
+      <div class="seg cmd-seg"><button data-cmd="led" class="${seqCmd ? '' : 'active'}">Показать эффект</button><button data-cmd="sequence_toggle" class="${seqCmd ? 'active' : ''}">Последовательность</button></div>
+      <div class="muted small">${seqCmd
+        ? (seqReady ? 'Нажатие запускает последовательность, следующее — останавливает.' : 'Последовательность не настроена на устройстве — кнопка ничего не сделает.')
+        : 'Нажатие показывает выбранный эффект на ленте.'}</div></div>`;
+    if (seqCmd) {
+      specific = commandGroup + `<div class="grp">
+        <div class="muted small">Кнопка не держит ленту: последовательность управляет ею со своим приоритетом. Запуск и остановка не сохраняются в память настроек.</div></div>`;
+    } else {
+      specific = commandGroup + `<div class="grp">
       <div class="grp-t">Держать после нажатия <span class="big" data-show="button.action.hold"></span></div>
       <div class="chips">${HOLD_PRESETS.map(s => `<button class="chip" data-hold="${s}">${s ? human(s) : '∞ до нажатия'}</button>`).join('')}</div>
       <label class="f"><span>Секунд</span><input type="number" min="0" max="7200" data-k="button.action.hold"></label>
@@ -2555,6 +2657,7 @@ function cardHtml(k) {
       <div class="grp-t">Повторное нажатие
         <div class="seg"><button data-repeat="extend">Продлить</button><button data-repeat="release">Отпустить</button></div></div>
       <div class="muted small" data-rhint></div></div>`;
+    }
   } else if (k === 'motion') {
     const ls = a.light_sensor;
     specific = `<div class="grp">
@@ -2592,6 +2695,21 @@ function cardHtml(k) {
       <div class="row mt"><button class="btn sm" data-lcur="dark">Текущее → «темно»</button><button class="btn sm" data-lcur="light">Текущее → «светло»</button></div></div>`;
   }
 
+  const hideLed = k === 'button' && a.command === 'sequence_toggle';
+  const ledGroup = hideLed ? '' : `<div class="grp">
+      <div class="grp-t">Что включить на ленте</div>
+      <div class="ledrow">
+        <div class="swwrap"><div class="swatch prev" data-swatch="${k}"></div><span class="muted" data-mname="${k}"></span></div>
+        <div class="ledctl">
+          <select data-k="${p}.mode">${modeOptions(a.led.mode)}</select>
+          <label class="f"><span>Яркость</span><input type="range" min="0" max="100" data-k="${p}.brightness"><span class="val" data-show="${p}.brightness"></span></label>
+          <label class="f"><span>Скорость</span><input type="range" min="0" max="100" data-k="${p}.speed"><span class="val" data-show="${p}.speed"></span></label>
+          <label class="f"><span>Цвет</span><input type="color" data-k="${p}.color" style="width:44px;height:32px"><span class="muted small" data-show="${p}.color"></span></label>
+        </div>
+      </div>
+      <div class="row mt"><button class="btn sm" data-try="${k}"><i data-ic="play"></i>Проверить на ленте</button></div>
+    </div>`;
+
   return acHead + `<div class="grp">
       <div class="grp-t">Приоритет <span class="big" data-show="${k}.priority"></span></div>
       <input type="range" min="0" max="255" data-k="${k}.priority" style="width:100%">
@@ -2607,19 +2725,7 @@ function cardHtml(k) {
       <div class="tl" data-tl="${k}"></div>
       <div class="ticks"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
     </div>
-    <div class="grp">
-      <div class="grp-t">Что включить на ленте</div>
-      <div class="ledrow">
-        <div class="swwrap"><div class="swatch prev" data-swatch="${k}"></div><span class="muted" data-mname="${k}"></span></div>
-        <div class="ledctl">
-          <select data-k="${p}.mode">${modeOptions(a.led.mode)}</select>
-          <label class="f"><span>Яркость</span><input type="range" min="0" max="100" data-k="${p}.brightness"><span class="val" data-show="${p}.brightness"></span></label>
-          <label class="f"><span>Скорость</span><input type="range" min="0" max="100" data-k="${p}.speed"><span class="val" data-show="${p}.speed"></span></label>
-          <label class="f"><span>Цвет</span><input type="color" data-k="${p}.color" style="width:44px;height:32px"><span class="muted small" data-show="${p}.color"></span></label>
-        </div>
-      </div>
-      <div class="row mt"><button class="btn sm" data-try="${k}"><i data-ic="play"></i>Проверить на ленте</button></div>
-    </div>`;
+    ${ledGroup}`;
 }
 
 function sequenceCardHtml() {
@@ -2681,14 +2787,13 @@ function updateSequenceCard(card) {
   const s = lastState && lastState.sequence;
 
   // Устройство само выключило разовую/конечную последовательность после завершения.
-  // Синхронизируем тумблер только если пользователь не менял is_active в черновике.
+  // Синхронизируем сохранённый is_active в черновике, чтобы следующее сохранение
+  // не включило автозапуск обратно. Тумблера в карточке больше нет.
   if (s && s.active === false && c.is_active !== false &&
       cfgOrig && cfgOrig.sequence &&
       c.is_active === cfgOrig.sequence.is_active) {
     c.is_active = false;
     cfgOrig.sequence.is_active = false;
-    const toggle = card.querySelector('[data-active="sequence"]');
-    if (toggle) toggle.checked = false;
   }
 
   card.querySelectorAll('[data-seq-count]').forEach(b => {
@@ -2700,19 +2805,7 @@ function updateSequenceCard(card) {
 
   const status = card.querySelector('[data-seq-status]');
   if (status) {
-    const draftActive = c.is_active !== false;
-    const unsaved = !cfgOrig || !cfgOrig.sequence ||
-      c.is_active !== cfgOrig.sequence.is_active;
-
-    if (!draftActive) {
-      status.textContent = 'Выключена';
-    } else if (unsaved) {
-      status.textContent = 'Включится после сохранения и перезагрузки';
-    } else if (s && s.running) {
-      status.textContent = 'Работает';
-    } else {
-      status.textContent = 'Ожидает запуска';
-    }
+    status.textContent = s && s.running ? 'Работает' : 'Ожидает запуска';
   }
 
   card.querySelectorAll('[data-seq-row]').forEach(row => {
@@ -2866,7 +2959,7 @@ function updateAuto() {
   const owner = lastState ? lastState.current_owner : null;
   Object.keys(AUTO).forEach(k => {
     const card = $('ac-' + k), c = cfg[k];
-    const isOff = !!c && c.is_active === false;
+    const isOff = k === 'sequence' ? false : (!!c && c.is_active === false);
     card.classList.toggle('owner', !!c && owner === k && !isOff && !(ledInfo && ledInfo.settings.manual));
     card.classList.toggle('off', isOff);
     if (!c) return;
@@ -2902,19 +2995,27 @@ function updateAuto() {
       segs.map(([s, e]) => `<div class="tl-seg" style="left:${s / 14.4}%;width:${(e - s) / 14.4}%${t ? '' : ';opacity:.35'}"></div>`).join('') +
       `<div class="tl-now" style="left:${now / 14.4}%" title="сейчас"></div>`;
 
-    // превью ленты
+    // превью ленты (в режиме последовательности блок скрыт)
     const led = a.led;
-    applyPreview(card.querySelector('[data-swatch]'), led.mode, led.color, led.brightness, led.speed);
-    card.querySelector('[data-mname]').textContent = modeName(led.mode);
+    const swatch = card.querySelector('[data-swatch]');
+    if (swatch) applyPreview(swatch, led.mode, led.color, led.brightness, led.speed);
+    const mname = card.querySelector('[data-mname]');
+    if (mname) mname.textContent = modeName(led.mode);
 
     if (k === 'button') {
-      card.querySelectorAll('[data-hold]').forEach(ch => ch.classList.toggle('sel', +ch.dataset.hold === a.hold));
+      const seqCmd = a.command === 'sequence_toggle';
+      card.querySelectorAll('[data-cmd]').forEach(b => {
+        b.classList.toggle('active', (b.dataset.cmd === 'sequence_toggle') === seqCmd);
+      });
+      const holdChips = card.querySelectorAll('[data-hold]');
+      holdChips.forEach(ch => ch.classList.toggle('sel', +ch.dataset.hold === a.hold));
       const rep = a.repeat === 'release' ? 'release' : 'extend';
       card.querySelectorAll('[data-repeat]').forEach(b => {
         b.classList.toggle('active', b.dataset.repeat === rep);
         b.disabled = a.hold === 0 && b.dataset.repeat === 'extend';   // без таймера «продлить» = никогда не погаснет
       });
-      card.querySelector('[data-rhint]').textContent = rep === 'release'
+      const rhint = card.querySelector('[data-rhint]');
+      if (rhint) rhint.textContent = rep === 'release'
         ? 'Нажатие во время работы отпускает ленту: возвращается то, что было до кнопки (режим, цвет, яркость). Повтор в первые полсекунды игнорируется (защита от двойного клика).'
         : 'Нажатие во время работы запускает отсчёт времени заново.';
     }
@@ -3074,6 +3175,10 @@ $('autoSec').addEventListener('click', async e => {
     updateAuto();
   }
   else if (d.repeat) { cfg.button.action.repeat = d.repeat; updateAuto(); }
+  else if (d.cmd) {
+    cfg.button.action.command = d.cmd === 'sequence_toggle' ? 'sequence_toggle' : 'led';
+    renderAuto();
+  }
   else if (d.seqAdd) {
     if (!cfg.sequence) return;
     cfg.sequence.steps = cfg.sequence.steps || [];
@@ -3168,6 +3273,7 @@ async function loadConfig() {
   updateAuto();
   renderHomeAutos();
   renderLed();
+  renderSequenceRun();
 }
 
 function resetConfig() {
@@ -3233,6 +3339,7 @@ function validateConfig() {
       });
       return;
     }
+    if (k === 'button' && c.action && c.action.command === 'sequence_toggle') return;
     const led = c.action.led;
     ['mode', 'speed', 'brightness'].forEach(f => {
       if (f === 'mode') { if (!(led.mode >= 0)) errs.push(`${T}: ${f} должен быть числом`); return; }
@@ -3304,6 +3411,7 @@ function route() {
   document.title = 'WebLed · ' + document.querySelector(`[data-nav=${page}] span`).textContent;
   window.scrollTo(0, 0);
   paintAll();
+  if ((page === 'home' || page === 'led' || page === 'auto') && booted) loadState();
   if (page === 'sys' && booted) { loadOtaConfig(); loadAuth(); loadTime(); }
   if (page === 'fx' && booted && !files) loadFiles().then(() => { if (!fxCurrent) newFile(); });
 }

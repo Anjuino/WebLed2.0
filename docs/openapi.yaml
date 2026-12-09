@@ -242,7 +242,7 @@ paths:
                 config:
                   summary: "?config="
                   value:
-                    button: { is_active: true, priority: 100, action: { hold: 0, repeat: release, led: { mode: 254, speed: 50, brightness: 100, color: { r: 255, g: 255, b: 255 } } } }
+                    button: { is_active: true, priority: 100, action: { command: led, hold: 0, repeat: release, led: { mode: 254, speed: 50, brightness: 100, color: { r: 255, g: 255, b: 255 } } } }
                 restart:
                   summary: "?restart="
                   value: { status: true }
@@ -266,7 +266,10 @@ paths:
             examples:
               button_toggle:
                 summary: Кнопка как выключатель (держит до повторного нажатия)
-                value: { button: { is_active: true, priority: 100, action: { hold: 0, repeat: release, led: { mode: 254, speed: 50, brightness: 100, color: { r: 255, g: 255, b: 255 } } } } }
+                value: { button: { is_active: true, priority: 100, action: { command: led, hold: 0, repeat: release, led: { mode: 254, speed: 50, brightness: 100, color: { r: 255, g: 255, b: 255 } } } } }
+              button_sequence:
+                summary: Кнопка запускает и останавливает последовательность
+                value: { button: { is_active: true, priority: 100, action: { command: sequence_toggle } } }
               light_sensor:
                 summary: Датчик света вечером
                 value: { light_sensor: { is_active: true, priority: 20, action: { dark: 300, light: 800, time: { start: { hour: 18, minute: 0 }, end: { hour: 8, minute: 0 } }, led: { mode: 254, speed: 50, brightness: 80, color: { r: 255, g: 180, b: 80 } } } } }
@@ -307,6 +310,57 @@ paths:
               examples:
                 ok: { value: { status: true } }
                 nvs_failed: { value: { status: false, error: "nvs write failed: schedule" } }
+        "400": { $ref: "#/components/responses/BodyError" }
+
+  # ------------------------------------------------------------------ SEQUENCE
+  /api/sequence:
+    post:
+      operationId: controlSequence
+      tags: [sequence]
+      summary: Запустить или остановить последовательность (без записи в NVS)
+      description: |
+        Управляет уже настроенной последовательностью в RAM. Используется кнопкой
+        «Запустить / Остановить последовательность» на странице «Лента».
+
+        - `start` — запустить, даже если `is_active` в NVS `false`;
+        - `stop` — остановить, NVS не трогается; разрешено и в ручном режиме;
+        - `toggle` — запустить, если не работает, иначе остановить.
+
+        В ручном режиме запуск отклоняется. Остановка асинхронная: поле `running`
+        в ответе — состояние сразу после команды, точное состояние — в
+        `GET /api/device?state` (`sequence.running`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [start, stop, toggle]
+                  default: toggle
+            examples:
+              start: { value: { action: start } }
+              stop: { value: { action: stop } }
+              toggle: { value: { action: toggle } }
+      responses:
+        "200":
+          description: "Команда принята"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: boolean }
+                  running: { type: boolean }
+                  error: { type: string }
+              examples:
+                started: { value: { status: true, running: true } }
+                stopped: { value: { status: true, running: false } }
+                error: { value: { status: false, error: "включён ручной режим — автоматика на паузе" } }
         "400": { $ref: "#/components/responses/BodyError" }
 
   # ------------------------------------------------------------------ NETWORK
@@ -784,7 +838,7 @@ components:
         sequence:
           type: object
           properties:
-            active: { type: boolean, description: "Включена ли последовательность" }
+            active: { type: boolean, description: "Включена ли последовательность в RAM; может быть true при is_active: false в NVS после запуска кнопкой или POST /api/sequence" }
             running: { type: boolean, description: "Выполняется ли она сейчас" }
             count_repeat: { type: integer, minimum: 0, maximum: 100, description: "0 — бесконечно, 1 — раз, 2..100 — проходов" }
             cycles_done: { type: integer, description: "Сколько полных проходов уже завершено" }
@@ -816,7 +870,19 @@ components:
         action:
           type: object
           properties:
-            hold: { type: integer, minimum: 0, maximum: 7200, description: "Сек держать ленту, 0..7200; 0 — до повторного нажатия (только с repeat release)" }
+            command:
+              type: string
+              enum: [led, sequence_toggle]
+              default: led
+              description: |
+                Что делает нажатие: `led` — показать эффект из `action.led` (работают `hold`/`repeat`);
+                `sequence_toggle` — запустить последовательность, если она не работает, или остановить её.
+                В режиме `sequence_toggle` кнопка не захватывает ленту и не использует `hold`/`repeat`;
+                последовательность управляет лентой со своим `priority`. Старт/стоп меняют только RAM,
+                в NVS не пишутся. Кнопка запускает последовательность даже при её `is_active: false`
+                в NVS — этот флаг управляет только автозапуском при загрузке. Если последовательность
+                не настроена — нажатие ничего не делает.
+            hold: { type: integer, minimum: 0, maximum: 7200, description: "Сек держать ленту, 0..7200; 0 — до повторного нажатия (только с repeat release). Только для command: led" }
             repeat:
               type: string
               enum: [extend, release]
@@ -904,8 +970,13 @@ components:
         `count_repeat: 1` — один проход, затем `release()` и `is_active: false` в NVS.
         `count_repeat: 2..100` — столько полных проходов, затем `release()` и `is_active: false`.
         Текущий шаг и счётчик проходов в NVS не сохраняются: после перезагрузки старт с первого.
+        Последовательностью можно управлять кнопкой: `button.action.command: sequence_toggle`
+        запускает её, если она не работает, и останавливает, если работает. Старт/стоп по кнопке
+        меняют только RAM, в NVS не пишутся; кнопка при этом не захватывает ленту.
+        В вебе тумблера у последовательности нет: запуск/остановка — на странице «Лента»
+        (`POST /api/sequence`) или физической кнопкой.
       properties:
-        is_active: { type: boolean, default: true }
+        is_active: { type: boolean, default: true, description: "Автозапуск при загрузке; в вебе тумблера нет" }
         priority: { type: integer, minimum: 0, maximum: 255, default: 18 }
         count_repeat: { type: integer, minimum: 0, maximum: 100, default: 1, description: "0 — бесконечно, 1 — один раз, 2..100 — количество полных проходов" }
         steps:

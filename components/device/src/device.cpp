@@ -64,6 +64,7 @@ device::device() : settings(STORAGE_DEVICE, false)
   add_automation<i_schedule>(KEY_SCHEDULE_CONFIG);
   add_automation<i_motion>(KEY_MOTION_CONFIG);
   add_automation<i_sequence>(KEY_SEQUENCE_CONFIG);
+  automations_ready = true;
 }
 
 device::~device()
@@ -77,6 +78,13 @@ device::~device()
 static const char *validate_automation_section(const char *key, cJSON *item) {
   cJSON *action = cJSON_GetObjectItem(item, "action");
   if (!cJSON_IsObject(action)) return nullptr;
+
+  // В режиме sequence_toggle поля hold/repeat не используются: не отклоняем
+  // сохранение из-за скрытого значения, которое кнопка всё равно не читает.
+  cJSON *command = cJSON_GetObjectItem(action, "command");
+  if (cJSON_IsString(command) && strcmp(command->valuestring, "sequence_toggle") == 0) {
+    return nullptr;
+  }
 
   cJSON *hold = cJSON_GetObjectItem(action, "hold");
   if (!cJSON_IsNumber(hold)) return nullptr;
@@ -680,6 +688,79 @@ static esp_err_t api_time_handler_post(httpd_req_t *req) {
   return send_json_status(req, "status", true, nullptr, nullptr);
 }
 
+static i_sequence *find_sequence(device *controller) {
+  if (!controller || !controller->automations_ready) return nullptr;
+  for (auto &item : controller->automations) {
+    if (item && item->get_name() == "sequence") {
+      return static_cast<i_sequence*>(item.get());
+    }
+  }
+  return nullptr;
+}
+
+static esp_err_t api_sequence_handler_post(httpd_req_t *req) {
+  if (!auth_check(req)) return ESP_OK;
+  device *controller = (device*)req->user_ctx;
+
+  char *buf = nullptr;
+  if (getjson(req, &buf) != ESP_OK) {
+    return send_json_status(req, "status", false, "error", "fail parse json");
+  }
+
+  cJSON *root = cJSON_Parse(buf);
+  free(buf);
+  if (!root) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+    return ESP_FAIL;
+  }
+
+  i_sequence *seq = find_sequence(controller);
+  if (!seq) {
+    cJSON_Delete(root);
+    return send_json_status(req, "status", false, "error", "последовательность не настроена");
+  }
+
+  cJSON *j_action = cJSON_GetObjectItem(root, "action");
+  const char *action = cJSON_IsString(j_action) ? j_action->valuestring : "toggle";
+
+  bool running = seq->is_running();
+  bool want_start = strcmp(action, "start") == 0 ||
+                    (strcmp(action, "toggle") == 0 && !running);
+  bool want_stop = strcmp(action, "stop") == 0 ||
+                   (strcmp(action, "toggle") == 0 && running);
+
+  if (!want_start && !want_stop) {
+    cJSON_Delete(root);
+    return send_json_status(req, "status", false, "error", "action: start|stop|toggle");
+  }
+
+  if (want_start && controller->is_manual()) {
+    cJSON_Delete(root);
+    return send_json_status(req, "status", false, "error", "включён ручной режим — автоматика на паузе");
+  }
+
+  if (want_start && !seq->has_steps()) {
+    cJSON_Delete(root);
+    return send_json_status(req, "status", false, "error", "в последовательности нет шагов");
+  }
+
+  if (want_start) {
+    seq->start_now();
+    running = seq->is_running();
+  } else {
+    seq->stop_now();
+    running = false;   // задача остановится асинхронно, для UI этого достаточно
+  }
+
+  cJSON_Delete(root);
+
+  cJSON *resp = cJSON_CreateObject();
+  if (!resp) return send_json_status(req, "status", false, "error", "OOM");
+  cJSON_AddBoolToObject(resp, "status", true);
+  cJSON_AddBoolToObject(resp, "running", running);
+  return send_resp_json(resp, req);
+}
+
 void device::register_handlers(httpd_handle_t httpd)
 {
   httpd_uri_t device_handler_post = {
@@ -769,6 +850,14 @@ void device::register_handlers(httpd_handle_t httpd)
     .user_ctx = this
   };
   httpd_register_uri_handler(httpd, &time_post);
+
+  httpd_uri_t sequence_post = {
+    .uri = "/api/sequence",
+    .method = HTTP_POST,
+    .handler = api_sequence_handler_post,
+    .user_ctx = this
+  };
+  httpd_register_uri_handler(httpd, &sequence_post);
 }
 
 bool device::is_time_synced() {
