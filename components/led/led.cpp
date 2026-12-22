@@ -75,6 +75,35 @@ led::led() : settings(STORAGE_LED, false)
     led_count = fixed;
     settings.set(KEY_LED_COUNT, led_count, true);
   }
+
+  // Режим при старте хранится отдельным blob'ом (один ключ NVS):
+  // enabled/mode/speed/brightness/color. Если ключа ещё нет, это просто
+  // выключенная настройка, значения по умолчанию берём из текущего состояния.
+  LedStartConfig boot_cfg{};
+  if (!settings.read_struct(KEY_LED_START_MODE, boot_cfg)) {
+    boot_cfg.enabled = 0;
+    boot_cfg.mode = 1;   // Радуга
+    boot_cfg.speed = speed;
+    boot_cfg.brightness = brightness;
+    boot_cfg.r = r;
+    boot_cfg.g = g;
+    boot_cfg.b = b;
+  } else if (boot_cfg.mode == 0) {
+    boot_cfg.mode = 1;
+  }
+  start_config = boot_cfg;
+
+  if (start_config.enabled) {
+    // Явный «Режим при старте» важнее восстановления последнего состояния save_mode.
+    if (start_config.mode != 0) mode = start_config.mode;
+    if (start_config.speed <= 100) speed = start_config.speed;
+    if (start_config.brightness <= 100) brightness = start_config.brightness;
+    r = start_config.r;
+    g = start_config.g;
+    b = start_config.b;
+    ESP_LOGI(TAG, "Режим при старте: Режим=%u, Скорость=%u, Яркость=%u, Цвет=(%u,%u,%u)",
+             mode, speed, brightness, r, g, b);
+  }
 }
 
 led::~led()
@@ -180,7 +209,9 @@ void led::set_pixel(uint16_t pixel_count, uint8_t r, uint8_t g, uint8_t b)
     return;
   }
 
-  uint8_t factor = (brightness * 255) / 100;
+  uint32_t factor = (uint32_t)brightness * 255 / 100;
+  uint8_t f = fade.load();
+  if (f != 255) factor = factor * f / 255;   // 255 — обычная работа, без изменений
   led_strip_set_pixel(led_strip, pixel_count,
       (r * factor) >> 8,
       (g * factor) >> 8,
@@ -211,6 +242,19 @@ void led::task()
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
   }
+}
+
+void led::set_fade(uint8_t value)
+{
+  if (fade.load() == value) return;
+  fade.store(value);
+
+  // Разовые эффекты (static_color, off, manual) уже отрисовались и спят
+  // в ожидании notify — им нужно перерисоваться с новым множителем.
+  // Непрерывные эффекты и так перерисовываются каждый кадр, их не будим,
+  // иначе их wait() начнёт просыпаться чаще и анимация ускорится.
+  const LedEffect *fx = find_effect(mode);
+  if (fx && !fx->continuous) refresh();
 }
 
 void led::show(void) 
@@ -305,4 +349,26 @@ void led::set_save_mode(bool new_save_mode, bool persist)
       settings.set(KEY_LED_SAVE_MODE, (uint8_t)new_save_mode, true);
     }
   }
+}
+
+bool led::set_start_config(const LedStartConfig &cfg)
+{
+  if (cfg.speed > 100 || cfg.brightness > 100) {
+    ESP_LOGW(TAG, "Режим при старте: скорость/яркость должны быть 0..100");
+    return false;
+  }
+  // 253 («Ручной»/попиксельно) не сохраняется: пиксели в NVS не хранятся.
+  if (cfg.enabled && (cfg.mode == 0 || cfg.mode == 253 ||
+      (cfg.mode != 255 && !is_valid_mode(cfg.mode)))) {
+    ESP_LOGW(TAG, "Режим при старте: недопустимый режим %u", cfg.mode);
+    return false;
+  }
+  if (!settings.set_blob(KEY_LED_START_MODE, &cfg, sizeof(cfg), true)) {
+    ESP_LOGE(TAG, "Ошибка сохранения режима при старте");
+    return false;
+  }
+  start_config = cfg;
+  ESP_LOGI(TAG, "Сохранён режим при старте: %s, Режим=%u, Скорость=%u, Яркость=%u",
+           cfg.enabled ? "вкл" : "выкл", cfg.mode, cfg.speed, cfg.brightness);
+  return true;
 }

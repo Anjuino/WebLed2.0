@@ -257,7 +257,7 @@ class NVSProxy {
     }
 
     template<typename T>
-    bool get_struct(const char* key, T& out_value) {
+    bool read_struct(const char* key, T& out_value) {
       static_assert(std::is_trivially_copyable_v<T>, "Struct must be trivially copyable");
       size_t size = sizeof(T);
       return get_blob(key, &out_value, size);
@@ -267,7 +267,7 @@ class NVSProxy {
     T get_struct(const char* key, T default_value = T{}) {
       static_assert(std::is_trivially_copyable_v<T>, "Struct must be trivially copyable");
       T value;
-      if (get_struct(key, value)) {
+      if (read_struct(key, value)) {
         return value;
       }
       return default_value;

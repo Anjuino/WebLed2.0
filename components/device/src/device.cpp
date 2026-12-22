@@ -50,7 +50,8 @@ void device::add_automation(const char *key) {
 device::device() : settings(STORAGE_DEVICE, false) 
 {
   owner_mutex = xSemaphoreCreateMutex();
-  manual_active = settings.get<uint8_t>(KEY_MANUAL_MODE, 0) != 0;
+  startup_manual_active = settings.get<uint8_t>(KEY_MANUAL_MODE, 0) != 0;
+  manual_active = startup_manual_active;
   ESP_LOGI(TAG, "Режим управления при старте: %s", manual_active ? "ручной" : "автоматика");
   wled = new led();
   xTaskCreatePinnedToCore(led::task_entry, "Led", 6 * 1024, wled, 10, NULL, 1);
@@ -254,8 +255,33 @@ static esp_err_t api_led_info_handler(httpd_req_t *req) {
       cJSON_AddNumberToObject(settings, "led_count", wLed->get_count_led());
       cJSON_AddBoolToObject(settings, "save_mode", wLed->get_save_mode());
       cJSON_AddBoolToObject(settings, "manual", controller->is_manual());
+      cJSON_AddBoolToObject(settings, "startup_manual", controller->is_startup_manual());
       cJSON_AddStringToObject(settings, "led_model", wLed->get_model() == LED_MODEL_WS2815 ? "ws2815" : "ws2812");
       cJSON_AddStringToObject(settings, "pixel_format", wLed->get_pixel_format() == LED_PIXEL_FORMAT_RGB ? "rgb" : "grb");
+
+      LedStartConfig start = wLed->get_start_config();
+      cJSON *start_cfg = cJSON_CreateObject();
+      if (start_cfg) {
+        cJSON_AddBoolToObject(start_cfg, "enabled", start.enabled != 0);
+        cJSON_AddNumberToObject(start_cfg, "mode", start.mode);
+        cJSON_AddNumberToObject(start_cfg, "speed", start.speed);
+        cJSON_AddNumberToObject(start_cfg, "brightness", start.brightness);
+        cJSON *start_color = cJSON_CreateObject();
+        if (start_color) {
+          cJSON_AddNumberToObject(start_color, "r", start.r);
+          cJSON_AddNumberToObject(start_color, "g", start.g);
+          cJSON_AddNumberToObject(start_color, "b", start.b);
+          cJSON_AddItemToObject(start_cfg, "color", start_color);
+        } else {
+          cJSON_Delete(start_cfg);
+          start_cfg = nullptr;
+        }
+      }
+      if (!start_cfg) {
+        cJSON_Delete(root);
+        return send_resp_json(NULL, req);
+      }
+      cJSON_AddItemToObject(settings, "start_mode", start_cfg);
       cJSON_AddItemToObject(root, "settings", settings);
     } else {
       cJSON_Delete(root);
@@ -307,6 +333,55 @@ static esp_err_t api_led_info_handler(httpd_req_t *req) {
   return send_resp_json(root, req);
 }
 
+// Разбор settings.start_mode из POST /api/led. Отсутствующие поля
+// оставляют прежние значения (cfg уже заполнен текущей настройкой).
+static const char *parse_start_config(cJSON *obj, LedStartConfig &cfg) {
+  cJSON *j_enabled = cJSON_GetObjectItem(obj, "enabled");
+  if (cJSON_IsBool(j_enabled)) cfg.enabled = cJSON_IsTrue(j_enabled) ? 1 : 0;
+
+  cJSON *j_mode = cJSON_GetObjectItem(obj, "mode");
+  if (j_mode) {
+    if (!cJSON_IsNumber(j_mode) || j_mode->valueint < 0 || j_mode->valueint > 255) {
+      return "start_mode: mode 0..255";
+    }
+    cfg.mode = (uint8_t)j_mode->valueint;
+  }
+
+  cJSON *j_speed = cJSON_GetObjectItem(obj, "speed");
+  if (j_speed) {
+    if (!cJSON_IsNumber(j_speed) || j_speed->valueint < 0 || j_speed->valueint > 100) {
+      return "start_mode: speed 0..100";
+    }
+    cfg.speed = (uint8_t)j_speed->valueint;
+  }
+
+  cJSON *j_brightness = cJSON_GetObjectItem(obj, "brightness");
+  if (j_brightness) {
+    if (!cJSON_IsNumber(j_brightness) || j_brightness->valueint < 0 || j_brightness->valueint > 100) {
+      return "start_mode: brightness 0..100";
+    }
+    cfg.brightness = (uint8_t)j_brightness->valueint;
+  }
+
+  cJSON *j_color = cJSON_GetObjectItem(obj, "color");
+  if (j_color) {
+    if (!cJSON_IsObject(j_color)) return "start_mode: color 0..255";
+    cJSON *r = cJSON_GetObjectItem(j_color, "r");
+    cJSON *g = cJSON_GetObjectItem(j_color, "g");
+    cJSON *b = cJSON_GetObjectItem(j_color, "b");
+    if (!cJSON_IsNumber(r) || !cJSON_IsNumber(g) || !cJSON_IsNumber(b) ||
+        r->valueint < 0 || r->valueint > 255 ||
+        g->valueint < 0 || g->valueint > 255 ||
+        b->valueint < 0 || b->valueint > 255) {
+      return "start_mode: color 0..255";
+    }
+    cfg.r = (uint8_t)r->valueint;
+    cfg.g = (uint8_t)g->valueint;
+    cfg.b = (uint8_t)b->valueint;
+  }
+  return nullptr;
+}
+
 static esp_err_t api_led_control_handler(httpd_req_t *req) {
   if (!auth_check(req)) return ESP_OK;
   device *controller = (device*)req->user_ctx;
@@ -336,10 +411,44 @@ static esp_err_t api_led_control_handler(httpd_req_t *req) {
       }
     }
 
+    // settings.start_mode («Режим при старте») тоже проверяем заранее,
+    // чтобы не применить остальные настройки при неверном значении.
+    cJSON *j_start = settings ? cJSON_GetObjectItem(settings, "start_mode") : nullptr;
+    bool has_start = j_start != nullptr;
+    LedStartConfig new_start = wLed->get_start_config();
+    if (has_start) {
+      const char *err = nullptr;
+      if (cJSON_IsNull(j_start)) {
+        new_start.enabled = 0;
+      } else if (cJSON_IsObject(j_start)) {
+        err = parse_start_config(j_start, new_start);
+      } else {
+        err = "start_mode: object required";
+      }
+      if (!err && (new_start.speed > 100 || new_start.brightness > 100 ||
+                   (new_start.enabled && (new_start.mode == 0 || new_start.mode == 253 ||
+                    (new_start.mode != 255 && !wLed->is_valid_mode(new_start.mode)))))) {
+        err = "start_mode: invalid mode or value";
+      }
+      if (err) {
+        cJSON_Delete(root);
+        return send_json_status(req, "status", false, "error", err);
+      }
+    }
+
     // settings.manual читаем до остальных изменений, чтобы в одном запросе
     // можно было включить ручное управление и сразу поменять ленту
     cJSON *manual = cJSON_GetObjectItem(settings, "manual");
     if(cJSON_IsBool(manual)) controller->set_manual(cJSON_IsTrue(manual));
+
+    // settings.startup_manual — только режим для следующего старта:
+    // текущий режим и владельца ленты не меняет
+    cJSON *startup_manual = settings ? cJSON_GetObjectItem(settings, "startup_manual") : nullptr;
+    if (cJSON_IsBool(startup_manual) &&
+        !controller->set_startup_manual(cJSON_IsTrue(startup_manual))) {
+      cJSON_Delete(root);
+      return send_json_status(req, "status", false, "error", "startup_manual save failed");
+    }
 
     // запрос меняет ленту, если пришёл state или leds_arr
     bool changes_led = cJSON_IsObject(cJSON_GetObjectItem(root, "state")) ||
@@ -377,6 +486,11 @@ static esp_err_t api_led_control_handler(httpd_req_t *req) {
         if (!ok || !wLed->set_strip_type(new_model, new_format)) {
           ESP_LOGW(TAG, "led: неизвестный led_model/pixel_format — игнор");
         }
+      }
+
+      if (has_start && !wLed->set_start_config(new_start)) {
+        cJSON_Delete(root);
+        return send_json_status(req, "status", false, "error", "start_mode save failed");
       }
     }
 
@@ -886,6 +1000,9 @@ bool device::engage(Automation *who) {
       who->has_saved = true;
     }
     current_owner = who;
+    // новый владелец не должен получить ленту, приглушённую переходом
+    // предыдущего источника (например, последовательности)
+    if (wled) wled->set_fade(255);
   }
   xSemaphoreGive(owner_mutex);
 
@@ -965,14 +1082,11 @@ void device::set_manual(bool on) {
     for (auto &a : automations) a->has_saved = false;
   }
 
-  // режим управления — такая же настройка, как led_count: переживает перезагрузку
-  if (was_active != on) {
-    if (!settings.set(KEY_MANUAL_MODE, (uint8_t)on, true)) {
-      ESP_LOGE(TAG, "Не удалось сохранить режим управления");
-    }
-  }
-
   xSemaphoreGive(owner_mutex);
+
+  // ручное управление не должно получить ленту, оставшуюся приглушённой
+  // после прерванного перехода последовательности
+  if (on && wled) wled->set_fade(255);
 
   if (on && !was_active) {
     ESP_LOGI(TAG, "manual: ручное управление ВКЛ, автоматика заблокирована (был %s)", prev ? prev->get_name().c_str() : "никто");
@@ -980,4 +1094,14 @@ void device::set_manual(bool on) {
     // ничего не восстанавливаем — ручное состояние остаётся, пока автоматике не понадобится лента
     ESP_LOGI(TAG, "manual: ручное управление ВЫКЛ, автоматика снова работает");
   }
+}
+
+bool device::set_startup_manual(bool on) {
+  if (!settings.set(KEY_MANUAL_MODE, (uint8_t)on, true)) {
+    ESP_LOGE(TAG, "Не удалось сохранить режим управления при старте");
+    return false;
+  }
+  startup_manual_active = on;
+  ESP_LOGI(TAG, "Режим управления при старте: %s (применится после перезагрузки)", on ? "ручной" : "автоматика");
+  return true;
 }

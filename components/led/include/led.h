@@ -20,6 +20,7 @@
 #define KEY_LED_BRIGHTNESS "brightness"
 #define KEY_LED_MODE "mode"
 #define KEY_LED_SAVE_MODE "safe_mode"
+#define KEY_LED_START_MODE "start_mode"    // LedStartConfig: режим, яркость, скорость и цвет при старте
 
 #define KEY_LED_COLOR_R "color_r"
 #define KEY_LED_COLOR_G "color_g"
@@ -29,6 +30,16 @@
 #define KEY_LED_PIXEL_FORMAT "px_format"   // led_pixel_format_t: GRB / RGB
 
 class led;
+
+// Состояние, которое контроллер применяет при старте (NVS ключ start_mode).
+// enabled == 0 — ключ не используется, восстанавливается старое поведение save_mode.
+struct LedStartConfig {
+  uint8_t enabled;
+  uint8_t mode;
+  uint8_t speed;
+  uint8_t brightness;
+  uint8_t r, g, b;
+};
 
 struct LedEffect {
   uint8_t id;                                  // Порядковый номер режима
@@ -55,6 +66,7 @@ class led {
     std::atomic<uint16_t> requested_count{0};   // != 0 — задача Led пересоздаст ленту
     std::atomic<bool> requested_reinit{false};   // сменился тип ленты — задача Led пересоздаст ленту
     std::atomic<bool> suspended{false};          // OTA-режим: лента ничего не выводит
+    std::atomic<uint8_t> fade{255};              // глобальное затухание 0..255 (переходы последовательности)
 
     void reinit_strip(uint16_t new_led_count);
 
@@ -69,6 +81,7 @@ class led {
       uint8_t brightness = 20;
       uint8_t mode = 0;
       bool save_mode = false;
+      LedStartConfig start_config{};
 
       virtual void task();
 
@@ -96,6 +109,8 @@ class led {
     void set_save_mode(bool new_save_mode, bool persist = true);
     bool get_save_mode() { return save_mode;};
     bool read_save_mode_from_nvs() { return settings.get<uint8_t>(KEY_LED_SAVE_MODE, 0) != 0; };
+    LedStartConfig get_start_config() const { return start_config; };
+    bool set_start_config(const LedStartConfig &cfg);   // сохраняет в NVS
     void set_mode(uint8_t new_mode, bool persist = false) { set_state(this->r, this->g, this->b, new_mode, this->speed, this->brightness, persist); };
     void set_color(uint8_t new_r, uint8_t new_g, uint8_t new_b, bool persist = false) { set_state(new_r, new_g, new_b, this->mode, this->speed, this->brightness, persist); };
     void set_brightness(uint8_t new_brightness, bool persist = false) { set_state(this->r, this->g, this->b, this->mode, this->speed, new_brightness, persist); };
@@ -123,6 +138,11 @@ class led {
     led_model_t get_model() { return model; };
     led_pixel_format_t get_pixel_format() { return pixel_format; };
     void show(void);
+
+    // Глобальный множитель яркости поверх любого эффекта.
+    // 255 — полная яркость, 0 — чёрный. В NVS не пишется.
+    void set_fade(uint8_t value);
+    uint8_t get_fade() const { return fade.load(); }
 
     void refresh() { if (task_handle) xTaskNotifyGive(task_handle); };
     void wait(uint32_t ms) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms)); };

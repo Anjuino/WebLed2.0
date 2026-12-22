@@ -13,6 +13,7 @@ class i_sequence : public Automation {
     static constexpr size_t MAX_ITEMS = 10;
     static constexpr uint16_t MAX_STEP_SEC = 3600;
     static constexpr uint8_t MAX_CYCLES = 100;
+    static constexpr uint16_t FADE_MS = 1000;   // длительность затухания/нарастания при смене шага
 
     struct item_t {
       uint8_t mode = 254;
@@ -43,6 +44,7 @@ class i_sequence : public Automation {
     void stop_task(const char *why);
     void mark_task_finished();
     bool wait_step(TickType_t ticks);
+    bool fade_to(uint8_t target, uint16_t ms);
     bool persist_active(bool active);
 
   public:

@@ -1069,8 +1069,17 @@ try {
       <label class="f"><span>Светодиодов</span><input type="number" id="ledCount" min="1" max="3000"></label>
       <label class="f"><span>Тип ленты</span><select id="ledModel"><option value="ws2812">WS2812 (5 В)</option><option value="ws2815">WS2815 (12 В)</option></select></label>
       <label class="f"><span>Порядок цветов</span><select id="ledPxFmt"><option value="grb">GRB</option><option value="rgb">RGB</option></select></label>
-      <div class="swrow mode-row"><span><b>Режим при старте</b></span><span class="seg" id="modeSeg"><button type="button" data-manual="0">Автоматика</button><button type="button" data-manual="1">Ручной</button></span></div>
+      <div class="swrow mode-row"><span><b>Управление при старте</b></span><span class="seg" id="modeSeg"><button type="button" data-manual="0">Автоматика</button><button type="button" data-manual="1">Ручной</button></span></div>
       <label class="swrow"><span><b>Запоминать состояние</b></span><span class="sw"><input type="checkbox" id="ledSave"><span></span></span></label>
+      <div class="card-sub">
+        <h4>Режим при старте</h4>
+        <label class="swrow"><span>Применять при запуске</span><span class="sw"><input type="checkbox" id="startEnabled"><span></span></span></label>
+        <label class="f"><span>Режим</span><select id="startMode"></select></label>
+        <label class="f"><span>Яркость</span><input type="range" id="startBright" min="0" max="100"><b class="val" id="startBrightV"></b></label>
+        <label class="f"><span>Скорость</span><input type="range" id="startSpeed" min="0" max="100"><b class="val" id="startSpeedV"></b></label>
+        <label class="f"><span>Цвет</span><input type="color" id="startColor"></label>
+        <p class="muted small">Контроллер при запуске включит выбранный режим с этой яркостью и скоростью. Настройка важнее «Запоминать состояние».</p>
+      </div>
       <div class="row between mt"><span></span><button class="btn primary" onclick="applySettings()"><i data-ic="check"></i>Сохранить</button></div>
     </div>
         <div class="card">
@@ -1479,10 +1488,17 @@ function hasAutomations() {
   return !!(lastState && (lastState.button || lastState.light_sensor || lastState.schedule || lastState.motion || lastState.sequence)) || !!(cfgOrig && (cfgOrig.button || cfgOrig.light_sensor || cfgOrig.schedule || cfgOrig.motion || cfgOrig.sequence));
 }
 
+function startupManualOn() {
+  if (!ledInfo) return false;
+  const s = ledInfo.settings;
+  // fallback на manual — для старых ответов без поля startup_manual
+  return s.startup_manual != null ? !!s.startup_manual : !!s.manual;
+}
+
 function renderModeChoice() {
   if (!ledInfo || !$('modeSeg')) return;
-  const manual = !!ledInfo.settings.manual;
-  $$('#modeSeg [data-manual]').forEach(b => b.classList.toggle('active', (b.dataset.manual === '1') === manual));
+  const startup = startupManualOn();
+  $$('#modeSeg [data-manual]').forEach(b => b.classList.toggle('active', (b.dataset.manual === '1') === startup));
 }
 
 let modeSelectSig = '';
@@ -1685,12 +1701,21 @@ async function setManual(on) {
   if (cfgOrig) updateAuto();
 }
 
+async function setStartupManual(on) {
+  const r = await api('POST', '/api/led', { settings: { startup_manual: on } });
+  if (!r.ok) return toast('Не удалось: ' + errText(r), 'err');
+  if (ledInfo) ledInfo.settings.startup_manual = on;
+  toast(on ? 'При старте будет ручной режим — применится после перезагрузки'
+           : 'При старте будет автоматика — применится после перезагрузки');
+  renderModeChoice();
+}
+
 $('modeSeg').addEventListener('click', e => {
   const b = e.target.closest('[data-manual]');
   if (!b) return;
   const on = b.dataset.manual === '1';
-  if (ledInfo && !!ledInfo.settings.manual === on) return;
-  setManual(on);
+  if (ledInfo && startupManualOn() === on) return;
+  setStartupManual(on);
 });
 
 // ---------- попиксельно ----------
@@ -1867,6 +1892,7 @@ function memText(total, free, minFree) {
   return `занято ${fmtBytes(total - free)} из ${fmtBytes(total)} · свободно ${fmtBytes(free)} · минимум свободного ${fmtBytes(minFree)}`;
 }
 
+let startModeSig = '';
 function renderSys() {
   if (lastInfo) {
     const i = lastInfo, m = i.memory_info || {};
@@ -1882,6 +1908,29 @@ function renderSys() {
     setVal($('ledModel'), ledInfo.settings.led_model || 'ws2812');
     setVal($('ledPxFmt'), ledInfo.settings.pixel_format || 'grb');
     if (document.activeElement !== $('ledSave')) $('ledSave').checked = !!ledInfo.settings.save_mode;
+
+    const st = ledInfo.settings.start_mode || { enabled: false, mode: 1, speed: ledInfo.state.speed, brightness: ledInfo.state.brightness, color: ledInfo.state.color };
+    // список режимов пересобираем только при изменении набора эффектов
+    const list = modes.filter(m => m.id_mode !== 253);
+    const sig = list.map(m => m.id_mode + ':' + m.name).join('|');
+    if (sig !== startModeSig) {
+      startModeSig = sig;
+      $('startMode').innerHTML = list.map(m => `<option value="${m.id_mode}">${m.id_mode} — ${esc(m.name)}</option>`).join('');
+    }
+    if (document.activeElement !== $('startEnabled')) $('startEnabled').checked = !!st.enabled;
+    if (document.activeElement !== $('startMode')) $('startMode').value = String(st.mode ?? 1);
+    if (document.activeElement !== $('startBright')) {
+      setVal($('startBright'), st.brightness ?? 0);
+      $('startBrightV').textContent = (st.brightness ?? 0) + '%';
+    }
+    if (document.activeElement !== $('startSpeed')) {
+      setVal($('startSpeed'), st.speed ?? 0);
+      $('startSpeedV').textContent = (st.speed ?? 0) + '%';
+    }
+    if (document.activeElement !== $('startColor')) {
+      const c = st.color || { r: 255, g: 255, b: 255 };
+      setVal($('startColor'), hex(c.r, c.g, c.b));
+    }
     renderModeChoice();
   }
 }
@@ -2135,15 +2184,32 @@ async function applySettings() {
   if (!Number.isInteger(count) || count < 1 || count > 3000) {
     return toast('Светодиодов: 1…3000', 'err');
   }
+  const startModeValue = $('startMode').value;
+  const startMode = startModeValue ? +startModeValue : 0;
+  const startBright = +$('startBright').value;
+  const startSpeed = +$('startSpeed').value;
+  if ($('startEnabled').checked && (!Number.isInteger(startMode) || !startModeValue)) {
+    return toast('Режим при старте: выберите режим', 'err');
+  }
   const r = await api('POST', '/api/led', { settings: {
     led_count: count,
     save_mode: $('ledSave').checked,
     led_model: $('ledModel').value,
     pixel_format: $('ledPxFmt').value,
+    start_mode: {
+      enabled: $('startEnabled').checked,
+      mode: startMode,
+      brightness: startBright,
+      speed: startSpeed,
+      color: rgb($('startColor').value),
+    },
   } });
   if (r.ok) { toast('Настройки ленты сохранены'); await loadLed(); }
   else toast('Не удалось: ' + errText(r), 'err');
 }
+
+$('startBright').addEventListener('input', e => $('startBrightV').textContent = e.target.value + '%');
+$('startSpeed').addEventListener('input', e => $('startSpeedV').textContent = e.target.value + '%');
 
 // ---------- обновление прошивки ----------
 const OTA_MAX = 0x190000;   // размер app-раздела (partitions.csv): больше в OTA-раздел не влезет

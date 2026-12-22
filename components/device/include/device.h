@@ -10,7 +10,7 @@
 #define KEY_SEQUENCE_CONFIG "seq_cfg"
 #define KEY_OTA_SERVER "ota_srv"
 #define KEY_OTA_TOKEN "ota_tok"
-#define KEY_MANUAL_MODE "manual_mode"   // 0 — автоматика, 1 — ручной режим
+#define KEY_MANUAL_MODE "manual_mode"   // режим управления при старте: 0 — автоматика, 1 — ручной
 
 #include <memory>
 #include "nvs_proxy.h"
@@ -33,6 +33,7 @@ class device {
     bool time_synced = false;                               // время получено (SNTP)
 
     bool manual_active = false;                             // ручное управление — всем engage отказ
+    bool startup_manual_active = false;                     // режим управления при старте (NVS)
 
   public:
     std::vector<std::unique_ptr<Automation>> automations;   // пул
@@ -51,6 +52,8 @@ class device {
     bool is_owner(Automation *who);   // лентой владеет именно этот источник
     void set_manual(bool on);   // вкл — автоматика заблокирована, пока пользователь не выключит
     bool is_manual() { return manual_active; };
+    bool set_startup_manual(bool on);   // только сохранить режим для следующего старта
+    bool is_startup_manual() { return startup_manual_active; };
     std::string get_owner_name();   // "" — лентой никто из автоматики не владеет
     bool has_automations() { return !automations.empty(); };
 

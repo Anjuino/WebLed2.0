@@ -79,7 +79,7 @@ paths:
         Все секции опциональны, отсутствующее поле — без изменений.
 
         Порядок обработки:
-        1. `settings.manual` применяется первым и сохраняется в NVS — можно в одном запросе включить ручной режим и поменять ленту.
+        1. `settings.manual` применяется первым — можно в одном запросе включить ручной режим и поменять ленту (текущий режим, в NVS не пишется). `settings.startup_manual` только сохраняется в NVS и не меняет текущий режим до перезагрузки.
         2. `settings.led_count` / `settings.save_mode` применяются всегда.
         3. Если есть `state` или `leds_arr`, есть автоматика и ручной режим выключен — они не применяются, ответ `409`.
         4. `leds_arr` переключает ленту в режим 253 «Ручной». Элементы без числового `id` или полного `color` пропускаются.
@@ -87,6 +87,9 @@ paths:
 
         `save_mode` только разрешает запись ручного состояния в NVS: автоматика не пишет никогда,
         а включение флага само по себе текущее состояние не сохраняет.
+
+        `settings.start_mode` — «Режим при старте»: сохраняется в NVS и применяется при следующем старте
+        (режим, яркость, скорость, цвет). Имеет приоритет над восстановлением состояния по `save_mode`.
 
         Неизвестный `state.mode` не даёт ошибку — поле игнорируется.
       requestBody:
@@ -750,9 +753,20 @@ components:
       properties:
         led_count: { type: integer, minimum: 1, maximum: 3000, description: "Количество светодиодов (NVS), 1..3000" }
         save_mode: { type: boolean, description: "Разрешить сохранение ручного состояния ленты в NVS. Автоматика и leds_arr не пишут; включение флага само по себе состояние не сохраняет" }
-        manual: { type: boolean, description: "Режим управления: true — ручной (автоматика заблокирована), false — автоматика. Хранится в NVS и применяется при старте" }
+        manual: { type: boolean, description: "Текущий режим управления: true — ручной (автоматика заблокирована), false — автоматика. Применяется сразу, в NVS не пишется" }
+        startup_manual: { type: boolean, description: "Режим управления при старте: true — ручной, false — автоматика. Хранится в NVS и применяется при перезагрузке; изменение не меняет текущий режим" }
         led_model: { type: string, enum: [ws2812, ws2815], description: "Тип ленты (NVS). Смена пересоздаёт ленту без перезагрузки" }
         pixel_format: { type: string, enum: [grb, rgb], description: "Порядок цветов (NVS). Можно передать только одно из двух полей" }
+        start_mode:
+          type: object
+          nullable: true
+          description: "«Режим при старте» (NVS controller/start_mode, blob). Если enabled: true, при загрузке применяются mode/speed/brightness/color; имеет приоритет над save_mode. null — выключить. Изменение не меняет ленту до перезагрузки"
+          properties:
+            enabled: { type: boolean }
+            mode: { type: integer, minimum: 1, maximum: 255, description: "id эффекта; 253 запрещён, 255 — выкл" }
+            speed: { type: integer, minimum: 0, maximum: 100 }
+            brightness: { type: integer, minimum: 0, maximum: 100 }
+            color: { $ref: "#/components/schemas/Color" }
     Mode:
       type: object
       properties:
@@ -771,7 +785,7 @@ components:
             Скрипты — с id от 10.
           items: { $ref: "#/components/schemas/Mode" }
       example:
-        settings: { led_count: 60, save_mode: true, manual: false, led_model: ws2812, pixel_format: grb }
+        settings: { led_count: 60, save_mode: true, manual: false, startup_manual: false, led_model: ws2812, pixel_format: grb, start_mode: { enabled: true, mode: 1, speed: 50, brightness: 80, color: { r: 255, g: 180, b: 80 } } }
         state: { mode: 254, speed: 50, brightness: 80, color: { r: 255, g: 64, b: 0 } }
         modes: [ { id_mode: 1, name: "Радуга" }, { id_mode: 254, name: "Статичный цвет" }, { id_mode: 255, name: "Выкл" } ]
     LedPixel:

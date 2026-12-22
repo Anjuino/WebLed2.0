@@ -235,6 +235,38 @@ bool i_sequence::wait_step(TickType_t ticks) {
   return ulTaskNotifyTake(pdTRUE, ticks) != 0;
 }
 
+// Плавно меняет глобальный множитель яркости ленты. Возвращает false,
+// если последовательность попросили остановить во время перехода.
+bool i_sequence::fade_to(uint8_t target, uint16_t ms) {
+  if (stop_requested.load() || !is_active) return false;
+
+  led *wled = dev->get_led();
+  if (!wled) return true;
+
+  uint8_t start = wled->get_fade();
+  if (start == target || ms == 0) {
+    wled->set_fade(target);
+    return true;
+  }
+
+  const uint16_t step_ms = 20;
+  uint16_t steps = ms / step_ms;
+  if (steps == 0) steps = 1;
+
+  for (uint16_t k = 1; k <= steps; ++k) {
+    if (stop_requested.load() || !is_active) return false;
+
+    int32_t v = (int32_t)start +
+                ((int32_t)target - (int32_t)start) * (int32_t)k / (int32_t)steps;
+    wled->set_fade((uint8_t)v);
+
+    if (wait_step(pdMS_TO_TICKS(step_ms))) return false;
+  }
+
+  wled->set_fade(target);
+  return true;
+}
+
 void i_sequence::task() {
   if (!is_active || items.empty()) {
     running = false;
@@ -242,6 +274,10 @@ void i_sequence::task() {
     vTaskDelete(nullptr);
     return;
   }
+
+  // стартуем всегда с полной яркости, чтобы не унаследовать чужое затухание
+  led *wled = dev->get_led();
+  if (wled) wled->set_fade(255);
 
   running = true;
 
@@ -266,8 +302,20 @@ void i_sequence::task() {
         return;
       }
 
+      // плавно погасить текущий эффект, чтобы смена режима не била в глаза
+      if (!fade_to(0, FADE_MS)) {
+        stop_task("остановлено во время затухания");
+        return;
+      }
+
       current = i;
       apply_step();
+
+      // плавно разжечь новый эффект
+      if (!fade_to(255, FADE_MS)) {
+        stop_task("остановлено во время нарастания");
+        return;
+      }
 
       TickType_t ticks = pdMS_TO_TICKS((uint32_t)items[i].time * 1000);
       if (ticks == 0) ticks = 1;
@@ -309,6 +357,8 @@ void i_sequence::finish_success() {
   ESP_LOGI(TAG, "последовательность завершена");
 
   set_active(false);       // RAM
+  led *wled = dev->get_led();
+  if (wled) wled->set_fade(255);   // не оставлять ленту приглушённой
   dev->release(this);      // вернуть состояние до запуска
   persist_active(false);   // NVS
 
@@ -321,6 +371,8 @@ void i_sequence::finish_success() {
 void i_sequence::stop_task(const char *why) {
   ESP_LOGI(TAG, "стоп: %s", why ? why : "");
 
+  led *wled = dev->get_led();
+  if (wled) wled->set_fade(255);   // не оставлять ленту приглушённой
   dev->release(this);
 
   running = false;
