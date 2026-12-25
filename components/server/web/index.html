@@ -924,6 +924,23 @@ try {
       <div class="row between mt">
         <button class="btn" onclick="togglePower()"><i data-ic="power"></i><span id="ledPowerT">Выключить</span></button>
       </div>
+      <div class="card-sub" id="autoOffBox" hidden>
+        <h4>Автовыключение</h4>
+        <label class="f"><span>Через, минут (1…720)</span><input type="number" id="autoOffMin" min="1" max="720" value="10"></label>
+        <div class="row">
+          <button class="btn sm" type="button" onclick="setAutoOffPreset(10)">10 мин</button>
+          <button class="btn sm" type="button" onclick="setAutoOffPreset(20)">20 мин</button>
+          <button class="btn sm" type="button" onclick="setAutoOffPreset(30)">30 мин</button>
+        </div>
+        <div class="row between mt">
+          <span class="muted small" id="autoOffStatus"></span>
+          <span class="row">
+            <button class="btn sm" id="autoOffCancel" onclick="cancelAutoOff()" hidden>Отменить</button>
+            <button class="btn sm primary" onclick="setAutoOff()"><i data-ic="clock"></i>Запустить</button>
+          </span>
+        </div>
+        <p class="muted small">Одноразово: после выключения таймер сбросится. Доступно только в ручном режиме.</p>
+      </div>
     </div>
 
     <div class="card span2" id="seqRunCard" hidden>
@@ -1501,6 +1518,64 @@ function renderModeChoice() {
   $$('#modeSeg [data-manual]').forEach(b => b.classList.toggle('active', (b.dataset.manual === '1') === startup));
 }
 
+let autoOffTickTimer = null;
+let autoOffRefreshTimer = null;
+let autoOffRemaining = 0;
+
+function stopAutoOffTimers() {
+  if (autoOffTickTimer) { clearInterval(autoOffTickTimer); autoOffTickTimer = null; }
+  if (autoOffRefreshTimer) { clearTimeout(autoOffRefreshTimer); autoOffRefreshTimer = null; }
+}
+
+function fmtAutoOff(sec) {
+  sec = Math.max(0, Math.ceil(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h ? `${h} ч ${String(m).padStart(2, '0')} мин` : `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function renderAutoOff() {
+  if (!ledInfo || !$('autoOffBox')) return;
+  const manual = !!ledInfo.settings.manual;
+  $('autoOffBox').hidden = !manual;
+  if (!manual) { stopAutoOffTimers(); return; }
+
+  const ao = ledInfo.auto_off || { active: false, minutes: 0, remaining_s: 0 };
+  const active = !!ao.active;
+  $('autoOffCancel').hidden = !active;
+  const status = $('autoOffStatus');
+  if (!active) {
+    stopAutoOffTimers();
+    status.textContent = 'Таймер не запущен';
+    return;
+  }
+
+  if (document.activeElement !== $('autoOffMin') && ao.minutes) $('autoOffMin').value = ao.minutes;
+  autoOffRemaining = Math.max(0, +ao.remaining_s || 0);
+
+  const paint = () => {
+    status.textContent = `Выключится через ${fmtAutoOff(autoOffRemaining)}`;
+    if (autoOffRemaining <= 0) {
+      if (autoOffTickTimer) { clearInterval(autoOffTickTimer); autoOffTickTimer = null; }
+      if (!autoOffRefreshTimer) {
+        autoOffRefreshTimer = setTimeout(() => {
+          autoOffRefreshTimer = null;
+          if (booted && !otaBusy) loadLed();
+        }, 500);
+      }
+    }
+  };
+  paint();
+
+  if (!autoOffTickTimer && autoOffRemaining > 0) {
+    autoOffTickTimer = setInterval(() => {
+      if (!ledInfo || !ledInfo.settings.manual) { stopAutoOffTimers(); return; }
+      autoOffRemaining = Math.max(0, autoOffRemaining - 1);
+      if (ledInfo.auto_off) ledInfo.auto_off.remaining_s = autoOffRemaining;
+      paint();
+    }, 1000);
+  }
+}
+
 let modeSelectSig = '';
 function renderLed() {
   if (!ledInfo) return;
@@ -1528,6 +1603,7 @@ function renderLed() {
   setVal($('ledSpeed'), s.speed); $('ledSpeedV').textContent = s.speed + '%';
   $('ledPowerT').textContent = s.mode === 255 ? 'Включить' : 'Выключить';
   renderModeChoice();
+  renderAutoOff();
   buildStrip();
   renderSequenceRun();
 }
@@ -1717,6 +1793,32 @@ $('modeSeg').addEventListener('click', e => {
   if (ledInfo && startupManualOn() === on) return;
   setStartupManual(on);
 });
+
+function setAutoOffPreset(m) {
+  $('autoOffMin').value = m;
+}
+
+async function setAutoOff() {
+  const m = +$('autoOffMin').value;
+  if (!Number.isInteger(m) || m < 1 || m > 720) {
+    return toast('Автовыключение: целое число минут 1…720', 'err');
+  }
+  const r = await api('POST', '/api/led', { auto_off: { minutes: m } });
+  if (!r.ok) return toast('Автовыключение: ' + errText(r), 'err');
+  if (ledInfo) ledInfo.auto_off = { active: true, minutes: m, remaining_s: m * 60 };
+  stopAutoOffTimers();
+  renderAutoOff();
+  toast(`Лента выключится через ${m} мин`);
+}
+
+async function cancelAutoOff() {
+  const r = await api('POST', '/api/led', { auto_off: null });
+  if (!r.ok) return toast('Автовыключение: ' + errText(r), 'err');
+  if (ledInfo) ledInfo.auto_off = { active: false, minutes: 0, remaining_s: 0 };
+  stopAutoOffTimers();
+  renderAutoOff();
+  toast('Автовыключение отменено');
+}
 
 // ---------- попиксельно ----------
 const PX_MAX = 300, PX_CHUNK = 160;   // ~45 байт на пиксель, тело запроса на устройстве < 8 КБ

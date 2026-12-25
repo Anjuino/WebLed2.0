@@ -91,6 +91,10 @@ paths:
         `settings.start_mode` — «Режим при старте»: сохраняется в NVS и применяется при следующем старте
         (режим, яркость, скорость, цвет). Имеет приоритет над восстановлением состояния по `save_mode`.
 
+        `auto_off` — отложенное одноразовое выключение ленты: `{ "minutes": 1..720 }` запускает/перезапускает
+        таймер, `null` или `{ "cancel": true }` отменяет. Доступно только в ручном режиме; при включении
+        автоматики таймер сбрасывается. Таймер хранится в RAM, после срабатывания сбрасывается.
+
         Неизвестный `state.mode` не даёт ошибку — поле игнорируется.
       requestBody:
         required: true
@@ -777,6 +781,13 @@ components:
       properties:
         settings: { $ref: "#/components/schemas/LedSettings" }
         state: { $ref: "#/components/schemas/LedState" }
+        auto_off:
+          type: object
+          description: "Отложенное выключение (только ручной режим, RAM). После срабатывания сбрасывается"
+          properties:
+            active: { type: boolean }
+            minutes: { type: integer, minimum: 0, maximum: 720, description: "Заданная длительность в минутах" }
+            remaining_s: { type: integer, minimum: 0, description: "Осталось секунд" }
         modes:
           type: array
           description: |
@@ -787,6 +798,7 @@ components:
       example:
         settings: { led_count: 60, save_mode: true, manual: false, startup_manual: false, led_model: ws2812, pixel_format: grb, start_mode: { enabled: true, mode: 1, speed: 50, brightness: 80, color: { r: 255, g: 180, b: 80 } } }
         state: { mode: 254, speed: 50, brightness: 80, color: { r: 255, g: 64, b: 0 } }
+        auto_off: { active: false, minutes: 0, remaining_s: 0 }
         modes: [ { id_mode: 1, name: "Радуга" }, { id_mode: 254, name: "Статичный цвет" }, { id_mode: 255, name: "Выкл" } ]
     LedPixel:
       type: object
@@ -802,6 +814,13 @@ components:
           type: array
           description: Попиксельная заливка; переключает в режим 253. ~45 байт на пиксель — помните про лимит 8 КБ
           items: { $ref: "#/components/schemas/LedPixel" }
+        auto_off:
+          nullable: true
+          description: "Отложенное одноразовое выключение: { minutes: 1..720 } или null/{cancel:true} для отмены. Только в ручном режиме"
+          type: object
+          properties:
+            minutes: { type: integer, minimum: 1, maximum: 720 }
+            cancel: { type: boolean }
 
     # ---------- устройство
     DeviceInfo:

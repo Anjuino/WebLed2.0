@@ -35,6 +35,12 @@ class device {
     bool manual_active = false;                             // ручное управление — всем engage отказ
     bool startup_manual_active = false;                     // режим управления при старте (NVS)
 
+    bool auto_off_active = false;                           // отложенное выключение (только ручной режим)
+    uint32_t auto_off_minutes = 0;
+    uint64_t auto_off_deadline_us = 0;
+    uint32_t auto_off_generation = 0;                       // защита от устаревшего срабатывания
+    TaskHandle_t auto_off_task = nullptr;
+
   public:
     std::vector<std::unique_ptr<Automation>> automations;   // пул
     bool automations_ready = false;                         // конструктор закончил наполнять пул
@@ -54,6 +60,10 @@ class device {
     bool is_manual() { return manual_active; };
     bool set_startup_manual(bool on);   // только сохранить режим для следующего старта
     bool is_startup_manual() { return startup_manual_active; };
+    static constexpr uint32_t MAX_AUTO_OFF_MINUTES = 720;   // 12 часов
+    bool set_auto_off(uint32_t minutes);        // запустить/перезапустить отложенное выключение
+    void cancel_auto_off();                     // сбросить таймер
+    bool get_auto_off(uint32_t &minutes, uint32_t &remaining_s);
     std::string get_owner_name();   // "" — лентой никто из автоматики не владеет
     bool has_automations() { return !automations.empty(); };
 
@@ -64,6 +74,8 @@ class device {
 
   private:
     template <typename T> void add_automation(const char *key);
+    static void auto_off_task_entry(void *pvParameters);
+    void auto_off_loop();
 };
 
 

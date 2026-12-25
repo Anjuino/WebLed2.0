@@ -10,6 +10,7 @@
 #include <cstring>
 #include <math.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "device";
 
@@ -56,6 +57,7 @@ device::device() : settings(STORAGE_DEVICE, false)
   wled = new led();
   xTaskCreatePinnedToCore(led::task_entry, "Led", 6 * 1024, wled, 10, NULL, 1);
   xTaskCreatePinnedToCore(memory_task, "WatchDevice", 4 * 1024, NULL, 2, NULL, 1);
+  xTaskCreatePinnedToCore(auto_off_task_entry, "AutoOff", 3 * 1024, this, 2, &auto_off_task, 1);
 
   fs = new FileSystem();
   script_engine_start(wled, fs);
@@ -308,6 +310,20 @@ static esp_err_t api_led_info_handler(httpd_req_t *req) {
 
       cJSON_AddItemToObject(root, "state", state);
     }
+
+    uint32_t auto_off_minutes = 0, auto_off_remaining = 0;
+    bool auto_off_active = controller->get_auto_off(auto_off_minutes, auto_off_remaining);
+    cJSON *auto_off = cJSON_CreateObject();
+    if (auto_off) {
+      cJSON_AddBoolToObject(auto_off, "active", auto_off_active);
+      cJSON_AddNumberToObject(auto_off, "minutes", auto_off_minutes);
+      cJSON_AddNumberToObject(auto_off, "remaining_s", auto_off_remaining);
+      cJSON_AddItemToObject(root, "auto_off", auto_off);
+    } else {
+      cJSON_Delete(root);
+      return send_resp_json(NULL, req);
+    }
+
     cJSON *modes = cJSON_CreateArray();
     if(modes) {
       size_t effects_count = 0;
@@ -436,6 +452,37 @@ static esp_err_t api_led_control_handler(httpd_req_t *req) {
       }
     }
 
+    // auto_off — отложенное выключение (только ручной режим).
+    // Проверяем формат заранее, чтобы не применить остальные настройки при ошибке.
+    cJSON *j_auto_off = cJSON_GetObjectItem(root, "auto_off");
+    bool has_auto_off = j_auto_off != nullptr;
+    bool auto_off_cancel = false;
+    uint32_t auto_off_minutes = 0;
+    if (has_auto_off) {
+      if (cJSON_IsNull(j_auto_off)) {
+        auto_off_cancel = true;
+      } else if (cJSON_IsObject(j_auto_off)) {
+        cJSON *j_cancel = cJSON_GetObjectItem(j_auto_off, "cancel");
+        cJSON *j_minutes = cJSON_GetObjectItem(j_auto_off, "minutes");
+        if (cJSON_IsBool(j_cancel) && cJSON_IsTrue(j_cancel)) {
+          auto_off_cancel = true;
+        } else if (cJSON_IsNumber(j_minutes)) {
+          int m = j_minutes->valueint;
+          if (m < 1 || m > (int)device::MAX_AUTO_OFF_MINUTES) {
+            cJSON_Delete(root);
+            return send_json_status(req, "status", false, "error", "auto_off: minutes 1..720");
+          }
+          auto_off_minutes = (uint32_t)m;
+        } else {
+          cJSON_Delete(root);
+          return send_json_status(req, "status", false, "error", "auto_off: minutes 1..720");
+        }
+      } else {
+        cJSON_Delete(root);
+        return send_json_status(req, "status", false, "error", "auto_off: object or null required");
+      }
+    }
+
     // settings.manual читаем до остальных изменений, чтобы в одном запросе
     // можно было включить ручное управление и сразу поменять ленту
     cJSON *manual = cJSON_GetObjectItem(settings, "manual");
@@ -448,6 +495,17 @@ static esp_err_t api_led_control_handler(httpd_req_t *req) {
         !controller->set_startup_manual(cJSON_IsTrue(startup_manual))) {
       cJSON_Delete(root);
       return send_json_status(req, "status", false, "error", "startup_manual save failed");
+    }
+
+    if (has_auto_off) {
+      if (auto_off_cancel) {
+        controller->cancel_auto_off();
+      } else if (auto_off_minutes > 0) {
+        if (!controller->is_manual() || !controller->set_auto_off(auto_off_minutes)) {
+          cJSON_Delete(root);
+          return send_json_status(req, "status", false, "error", "автовыключение доступно только в ручном режиме");
+        }
+      }
     }
 
     // запрос меняет ленту, если пришёл state или leds_arr
@@ -1082,7 +1140,22 @@ void device::set_manual(bool on) {
     for (auto &a : automations) a->has_saved = false;
   }
 
+  // при выходе из ручного режима отложенное выключение сбрасывается
+  bool cancel_auto = false;
+  if (!on && auto_off_active) {
+    auto_off_active = false;
+    auto_off_minutes = 0;
+    auto_off_deadline_us = 0;
+    auto_off_generation++;
+    cancel_auto = true;
+  }
+
   xSemaphoreGive(owner_mutex);
+
+  if (cancel_auto) {
+    if (auto_off_task) xTaskNotifyGive(auto_off_task);
+    ESP_LOGI(TAG, "автовыключение: сброшено при включении автоматики");
+  }
 
   // ручное управление не должно получить ленту, оставшуюся приглушённой
   // после прерванного перехода последовательности
@@ -1104,4 +1177,101 @@ bool device::set_startup_manual(bool on) {
   startup_manual_active = on;
   ESP_LOGI(TAG, "Режим управления при старте: %s (применится после перезагрузки)", on ? "ручной" : "автоматика");
   return true;
+}
+
+bool device::set_auto_off(uint32_t minutes) {
+  if (minutes < 1 || minutes > MAX_AUTO_OFF_MINUTES) return false;
+
+  xSemaphoreTake(owner_mutex, portMAX_DELAY);
+  if (!manual_active) {
+    xSemaphoreGive(owner_mutex);
+    return false;
+  }
+  auto_off_active = true;
+  auto_off_minutes = minutes;
+  auto_off_deadline_us = (uint64_t)esp_timer_get_time() +
+                         (uint64_t)minutes * 60ULL * 1000000ULL;
+  auto_off_generation++;
+  TaskHandle_t task = auto_off_task;
+  xSemaphoreGive(owner_mutex);
+
+  if (task) xTaskNotifyGive(task);
+  ESP_LOGI(TAG, "автовыключение: через %lu мин", (unsigned long)minutes);
+  return true;
+}
+
+void device::cancel_auto_off() {
+  xSemaphoreTake(owner_mutex, portMAX_DELAY);
+  bool was_active = auto_off_active;
+  auto_off_active = false;
+  auto_off_minutes = 0;
+  auto_off_deadline_us = 0;
+  auto_off_generation++;
+  TaskHandle_t task = auto_off_task;
+  xSemaphoreGive(owner_mutex);
+
+  if (was_active) {
+    if (task) xTaskNotifyGive(task);
+    ESP_LOGI(TAG, "автовыключение: отменено");
+  }
+}
+
+bool device::get_auto_off(uint32_t &minutes, uint32_t &remaining_s) {
+  minutes = 0;
+  remaining_s = 0;
+  xSemaphoreTake(owner_mutex, portMAX_DELAY);
+  bool active = auto_off_active && manual_active;
+  if (active) {
+    minutes = auto_off_minutes;
+    int64_t remain_us = (int64_t)auto_off_deadline_us - esp_timer_get_time();
+    remaining_s = remain_us <= 0 ? 0 : (uint32_t)((remain_us + 999999) / 1000000);
+  }
+  xSemaphoreGive(owner_mutex);
+  return active;
+}
+
+void device::auto_off_task_entry(void *pvParameters) {
+  static_cast<device*>(pvParameters)->auto_off_loop();
+}
+
+void device::auto_off_loop() {
+  for (;;) {
+    uint32_t generation = 0;
+    uint64_t deadline_us = 0;
+    bool active = false;
+
+    xSemaphoreTake(owner_mutex, portMAX_DELAY);
+    active = auto_off_active && manual_active;
+    generation = auto_off_generation;
+    deadline_us = auto_off_deadline_us;
+    xSemaphoreGive(owner_mutex);
+
+    if (!active) {
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      continue;
+    }
+
+    int64_t remain_us = (int64_t)deadline_us - esp_timer_get_time();
+    if (remain_us <= 0) {
+      bool fired = false;
+      xSemaphoreTake(owner_mutex, portMAX_DELAY);
+      if (auto_off_active && auto_off_generation == generation && manual_active) {
+        auto_off_active = false;
+        auto_off_minutes = 0;
+        auto_off_deadline_us = 0;
+        auto_off_generation++;
+        if (wled) wled->set_mode(255, true);
+        fired = true;
+      }
+      xSemaphoreGive(owner_mutex);
+      if (fired) ESP_LOGI(TAG, "автовыключение: таймер сработал, лента выключена");
+      continue;
+    }
+
+    uint64_t remain_ms = (uint64_t)((remain_us + 999) / 1000);
+    uint64_t ticks64 = remain_ms * (uint64_t)configTICK_RATE_HZ / 1000ULL;
+    TickType_t ticks = ticks64 >= (uint64_t)portMAX_DELAY ? portMAX_DELAY : (TickType_t)ticks64;
+    if (ticks == 0) ticks = 1;
+    ulTaskNotifyTake(pdTRUE, ticks);
+  }
 }
